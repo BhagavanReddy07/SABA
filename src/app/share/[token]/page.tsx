@@ -19,9 +19,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export default async function SharedConversationPage({ params }: { params: Promise<{ token: string }> }) {
   const { token } = await params;
-  const payload = verifyToken<{ p?: unknown; cid?: unknown }>(decodeURIComponent(token));
+  const payload = verifyToken<{ p?: unknown; cid?: unknown; v?: unknown }>(decodeURIComponent(token));
   if (!payload || payload.p !== 'sh' || typeof payload.cid !== 'string' || !UUID.test(payload.cid)) notFound();
-  const shared = await getSharedConversation(payload.cid);
+  const shared = await getSharedConversation(payload.cid, typeof payload.v === 'number' ? payload.v : undefined);
   if (!shared) notFound();
   const first = shared.owner.split(' ')[0];
 
@@ -38,7 +38,7 @@ export default async function SharedConversationPage({ params }: { params: Promi
         </Link>
       </header>
       <main className="relative z-10 mx-auto max-w-3xl px-4 pb-20">
-        <h1 className="font-display text-2xl font-bold text-slate-100">{shared.conversation.title}</h1>
+        <h1 className="font-display text-2xl font-bold text-slate-100 [overflow-wrap:anywhere]">{shared.conversation.title}</h1>
         <p className="mt-1 text-xs text-slate-500">
           Shared by {first} · {new Date(shared.conversation.updatedAt).toLocaleDateString('en-US', { dateStyle: 'medium' })}
         </p>
@@ -46,7 +46,7 @@ export default async function SharedConversationPage({ params }: { params: Promi
           {shared.messages.map((m) => (
             <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : ''}`}>
               <div
-                className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                className={`min-w-0 max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed [overflow-wrap:anywhere] ${
                   m.role === 'user'
                     ? 'whitespace-pre-wrap bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white'
                     : 'glass-deep text-slate-200'
@@ -55,7 +55,7 @@ export default async function SharedConversationPage({ params }: { params: Promi
                 {m.role === 'user' ? (
                   m.content
                 ) : (
-                  <div className="prose-saba">
+                  <div className="prose-saba [&_pre]:overflow-x-auto [&_table]:block [&_table]:overflow-x-auto">
                     <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{stripCitations(m.content)}</ReactMarkdown>
                   </div>
                 )}

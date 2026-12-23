@@ -11,6 +11,7 @@ import { sha256 } from '@/server/tokens';
 export const maxDuration = 60;
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const MAX_BATCH = 20;
 const EXPOSED = ['search_memory', 'remember', 'forget', 'list_tasks', 'create_reminder', 'complete_task', 'log_goal'];
 
 type Rpc = { jsonrpc?: unknown; id?: string | number | null; method?: unknown; params?: any };
@@ -78,10 +79,6 @@ export async function POST(request: NextRequest): Promise<Response> {
       headers: { 'WWW-Authenticate': 'Bearer realm="saba"' },
     });
   }
-  if ((await hitRateLimit(`mcp:${user.id}`, 600)) > 120) {
-    return Response.json(rpcError(null, -32002, 'Rate limit exceeded — try again in a few minutes'), { status: 429 });
-  }
-
   let body: unknown;
   try {
     body = await request.json();
@@ -90,6 +87,12 @@ export async function POST(request: NextRequest): Promise<Response> {
   }
   const batch = Array.isArray(body);
   const messages = (batch ? body : [body]) as Rpc[];
+  if (!messages.length || messages.length > MAX_BATCH) {
+    return Response.json(rpcError(null, -32600, `Send between 1 and ${MAX_BATCH} messages per batch`), { status: 400 });
+  }
+  if ((await hitRateLimit(`mcp:${user.id}`, 600, messages.length)) > 120) {
+    return Response.json(rpcError(null, -32002, 'Rate limit exceeded — try again in a few minutes'), { status: 429 });
+  }
   const replies = (await Promise.all(messages.map((m) => handleRpc(m, user)))).filter(Boolean);
   if (!replies.length) return new Response(null, { status: 202 });
   return Response.json(batch ? replies : replies[0]);

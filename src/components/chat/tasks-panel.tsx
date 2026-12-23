@@ -1,11 +1,12 @@
 'use client';
 
 import { useState } from 'react';
-import { Bell, CalendarPlus, CheckSquare, Download, Flame, Plus, Square, Target, Trash2, X } from 'lucide-react';
-import type { Goal, Task } from '@/lib/types';
+import { Bell, CalendarPlus, CheckSquare, Download, Flame, Plus, Repeat, Square, Target, Trash2, X } from 'lucide-react';
+import type { Goal, Recurrence, Task } from '@/lib/types';
 import { downloadIcs, googleCalendarUrl } from '@/lib/calendar';
 import { secondPerson } from '@/lib/format';
 import { streakDays } from '@/lib/goals';
+import { asRecurrence, recurrenceLabel, RECURRENCES } from '@/lib/recurrence';
 
 const PRIORITY_DOT: Record<Task['priority'], string> = {
   low: 'bg-slate-500',
@@ -16,7 +17,7 @@ const PRIORITY_DOT: Record<Task['priority'], string> = {
 type Props = {
   tasks: Task[];
   goals: Goal[];
-  onAddTask: (content: string, dueAt: string | undefined, priority: Task['priority']) => void;
+  onAddTask: (content: string, dueAt: string | undefined, priority: Task['priority'], recurrence: Recurrence | null) => void;
   onToggleTask: (task: Task) => void;
   onDeleteTask: (id: string) => void;
   /** Prefills the composer with a check-in for this goal. */
@@ -33,6 +34,7 @@ export function TasksPanel({ tasks, goals, onAddTask, onToggleTask, onDeleteTask
   const [draft, setDraft] = useState('');
   const [dueDraft, setDueDraft] = useState('');
   const [priority, setPriority] = useState<Task['priority']>('medium');
+  const [repeat, setRepeat] = useState<Recurrence | null>(null);
   const openCount = tasks.filter((t) => !t.completedAt).length;
 
   const add = () => {
@@ -40,7 +42,8 @@ export function TasksPanel({ tasks, goals, onAddTask, onToggleTask, onDeleteTask
     if (!trimmed) return;
     setDraft('');
     setDueDraft('');
-    onAddTask(trimmed, dueDraft ? new Date(dueDraft).toISOString() : undefined, priority);
+    setRepeat(null);
+    onAddTask(trimmed, dueDraft ? new Date(dueDraft).toISOString() : undefined, priority, dueDraft ? repeat : null);
   };
 
   return (
@@ -94,14 +97,14 @@ export function TasksPanel({ tasks, goals, onAddTask, onToggleTask, onDeleteTask
                 type="datetime-local"
                 value={dueDraft}
                 onChange={(e) => setDueDraft(e.target.value)}
-                className="input-dark !py-1.5 text-xs text-slate-400 [color-scheme:dark]"
+                className="input-dark min-w-0 !py-1.5 text-xs text-slate-400 [color-scheme:dark]"
                 aria-label="Remind me at (optional)"
                 title="Optional: get a reminder at this time"
               />
               <select
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as Task['priority'])}
-                className="input-dark !w-24 !px-2 !py-1.5 text-xs text-slate-400"
+                className="input-dark !w-24 shrink-0 !px-2 !py-1.5 text-xs text-slate-400"
                 aria-label="Priority"
               >
                 <option value="low">Low</option>
@@ -109,6 +112,21 @@ export function TasksPanel({ tasks, goals, onAddTask, onToggleTask, onDeleteTask
                 <option value="high">High</option>
               </select>
             </div>
+            {dueDraft && (
+              <select
+                value={repeat ?? ''}
+                onChange={(e) => setRepeat(asRecurrence(e.target.value))}
+                className="input-dark !py-1.5 text-xs text-slate-400"
+                aria-label="Repeat"
+              >
+                <option value="">Doesn&apos;t repeat</option>
+                {RECURRENCES.map((r) => (
+                  <option key={r} value={r}>
+                    {recurrenceLabel(r)}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div className="flex-1 space-y-2 overflow-y-auto px-4 pb-6">
@@ -139,6 +157,11 @@ export function TasksPanel({ tasks, goals, onAddTask, onToggleTask, onDeleteTask
                           }`}
                         >
                           <Bell className="h-3 w-3" /> {formatDue(t.dueAt)}
+                          {t.recurrence && (
+                            <>
+                              <Repeat className="ml-1 h-3 w-3" /> {recurrenceLabel(t.recurrence)}
+                            </>
+                          )}
                         </p>
                       )}
                     </div>

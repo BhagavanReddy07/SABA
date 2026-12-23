@@ -52,6 +52,13 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run db:init
+      - name: Database tests
+        env:
+          TEST_DATABASE_URL: postgresql://saba:saba_password@localhost:5432/saba_test
+        run: |
+          psql "$DATABASE_URL" -c 'CREATE DATABASE saba_test'
+          DATABASE_URL="$TEST_DATABASE_URL" npm run db:init
+          npm run test:db
       - run: npx playwright install --with-deps chromium
       - run: npm run build
       - run: npm run test:e2e

@@ -8,7 +8,7 @@ import { KeyRound, Loader2, Sparkles } from 'lucide-react';
 /** Landing page for the password-reset email link (/reset?token=…). */
 export default function ResetPasswordPage() {
   const router = useRouter();
-  const [token, setToken] = useState('');
+  const [token, setToken] = useState<string | null>(null);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -58,7 +58,7 @@ export default function ResetPasswordPage() {
         </h1>
         <p className="mb-6 mt-1 text-center text-xs text-slate-500">This signs you out everywhere else.</p>
 
-        {!token ? (
+        {token === null ? null : !token ? (
           <p className="text-center text-sm text-slate-400">
             This page needs the link from your reset email.{' '}
             <Link href="/login" className="text-violet-300 hover:underline">

@@ -79,7 +79,7 @@ const DAY = 86_400_000;
 const parseDate = (s: string): number | null => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
   const t = Date.parse(`${s}T00:00:00Z`);
-  return Number.isNaN(t) ? null : t;
+  return Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== s ? null : t;
 };
 const fmtDate = (t: number) =>
   new Date(t).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' });

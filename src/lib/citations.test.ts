@@ -18,3 +18,8 @@ test('links only refs that exist; drops unknown ones', () => {
   assert.equal(out, 'Pune [M2](#cite:M2).');
   assert.equal(linkCitations('nothing [X1] here [M5]', new Set()), 'nothing [X1] here');
 });
+
+test('a citation on its own line does not join onto the line above', () => {
+  assert.equal(linkCitations('```\nx = 1\n```\n[M1]\nmore', new Set(['M1'])), '```\nx = 1\n```\n [M1](#cite:M1)\nmore');
+  assert.equal(stripCitations('see this [M1]\n[M2]\nnext'), 'see this\n\nnext');
+});

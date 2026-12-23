@@ -4,6 +4,7 @@ import { useEffect, useState, useRef } from 'react';
 import { Check, Download, Loader2, RefreshCcw, Share2, Sparkles, X } from 'lucide-react';
 import type { Wrapped } from '@/lib/types';
 import { secondPerson } from '@/lib/format';
+import { useModal } from '@/components/ui/use-modal';
 
 type Props = { open: boolean; onClose: () => void; userName: string };
 
@@ -181,12 +182,8 @@ export function WrappedDialog({ open, onClose, userName }: Props) {
   // Per-period cache for this session — toggling month/year doesn't re-spend the 20/hour budget.
   const cache = useRef(new Map<Wrapped['period'], Wrapped>());
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModal(dialogRef, open, onClose);
 
   useEffect(() => {
     if (!open) return;
@@ -276,14 +273,14 @@ export function WrappedDialog({ open, onClose, userName }: Props) {
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="wrapped-title">
+    <div ref={dialogRef} className="fixed inset-0 z-[60] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="wrapped-title">
       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} aria-hidden />
       <div className="animate-fade-up glass-deep relative flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl bg-surface/95 p-5">
         <div className="mb-4 flex items-center justify-between gap-2">
           <h2 id="wrapped-title" className="flex items-center gap-2 font-display text-base font-bold text-slate-100">
             <Sparkles className="h-4 w-4 text-violet-400" /> SABA Wrapped
           </h2>
-          <button onClick={onClose} className="btn-icon" aria-label="Close Wrapped" autoFocus>
+          <button onClick={onClose} className="btn-icon" aria-label="Close Wrapped">
             <X className="h-4 w-4" />
           </button>
         </div>

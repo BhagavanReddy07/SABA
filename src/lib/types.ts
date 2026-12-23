@@ -97,12 +97,15 @@ export type Memory = {
   sourceConversationTitle: string | null;
 };
 
+export type Recurrence = 'daily' | 'weekdays' | 'weekly' | 'biweekly' | 'monthly' | 'quarterly' | 'yearly';
+
 export type Task = {
   id: string;
   content: string;
   kind: 'task' | 'reminder';
   priority: 'low' | 'medium' | 'high';
   dueAt: string | null;
+  recurrence: Recurrence | null;
   completedAt: string | null;
   createdAt: string;
 };

@@ -56,7 +56,7 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
     <div
       className={`pointer-events-auto flex max-w-md items-center gap-3 rounded-xl border bg-surface/95 px-4 py-2.5 text-xs text-slate-200 shadow-2xl backdrop-blur-xl transition duration-300 ${TONE[toast.tone ?? 'default']} ${shown ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0'}`}
     >
-      <span className="min-w-0 flex-1 leading-relaxed">{toast.text}</span>
+      <span className="min-w-0 flex-1 leading-relaxed [overflow-wrap:anywhere]">{toast.text}</span>
       {toast.action && (
         <button
           onClick={() => {

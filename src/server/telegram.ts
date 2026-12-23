@@ -13,8 +13,11 @@ import {
   snoozeTaskById,
 } from './db';
 import { chatStream } from './assistant';
+import { hasVision } from './llm';
+import { hasTranscription, transcribe } from './speech';
 import { actionLabel, actionUrl } from '@/lib/actions';
 import { stripCitations } from '@/lib/citations';
+import { recurrenceLabel } from '@/lib/recurrence';
 import { formatDue } from './email';
 import { hmac } from './tokens';
 
@@ -97,9 +100,66 @@ async function edit(chatId: string, messageId: number, text: string, html: boole
 
 const LIMIT = 3900; // Telegram allows 4096; leave room for HTML tags
 
+const MAX_AUDIO_SECONDS = 5 * 60;
+const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+
+type PhotoSize = { file_id: string; width: number; height: number; file_size?: number };
+
+export function pickPhoto(sizes: PhotoSize[]): PhotoSize | null {
+  const fitting = sizes.filter((s) => (s.file_size ?? 0) <= MAX_IMAGE_BYTES);
+  return fitting.sort((a, b) => b.width * b.height - a.width * a.height)[0] ?? null;
+}
+
+export type Incoming =
+  | { kind: 'text' }
+  | { kind: 'audio'; fileId: string; filename?: string; mimeType: string }
+  | { kind: 'image'; fileId: string; mimeType: string }
+  | { kind: 'rejected'; reply: string };
+
+export function classifyMessage(msg: any): Incoming {
+  const reject = (reply: string): Incoming => ({ kind: 'rejected', reply });
+  const audio = msg.voice ?? msg.audio;
+  const image = IMAGE_TYPES.includes(msg.document?.mime_type) ? msg.document : null;
+  const possible = ['text', ...(hasTranscription() ? ['voice notes'] : []), ...(hasVision() ? ['photos'] : [])];
+  const only = `I can only read ${possible.join(', ')} here for now.`;
+
+  if (audio) {
+    if (!hasTranscription()) return reject(only);
+    if (audio.duration > MAX_AUDIO_SECONDS) return reject('That recording is too long for me. Please keep it under 5 minutes.');
+    if (audio.file_size > MAX_AUDIO_BYTES) return reject('That audio file is too big for me. Please keep it under 20 MB.');
+    return { kind: 'audio', fileId: audio.file_id, filename: audio.file_name, mimeType: audio.mime_type ?? 'audio/ogg' };
+  }
+  if (msg.photo || image) {
+    if (!hasVision()) return reject(only);
+    const file = msg.photo ? pickPhoto(msg.photo) : image.file_size > MAX_IMAGE_BYTES ? null : image;
+    if (!file) return reject('That image is too big for me. Please keep it under 2 MB.');
+    return { kind: 'image', fileId: file.file_id, mimeType: image?.mime_type ?? 'image/jpeg' };
+  }
+  return (msg.text ?? msg.caption)?.trim() ? { kind: 'text' } : reject(only);
+}
+
+async function download(fileId: string, maxBytes: number): Promise<{ bytes: Uint8Array; name: string }> {
+  const path: string = (await tg('getFile', { file_id: fileId })).file_path;
+  let bytes: Uint8Array;
+  try {
+    const res = await fetch(`https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${path}`, {
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    bytes = new Uint8Array(await res.arrayBuffer());
+  } catch {
+    throw new Error('telegram file download failed');
+  }
+  if (bytes.length > maxBytes) throw new Error('telegram file too large');
+  return { bytes, name: path.slice(path.lastIndexOf('/') + 1) };
+}
+
 export async function sendReminderTelegram(task: DueTask): Promise<boolean> {
   if (!hasTelegram() || !task.telegramChatId) return false;
-  const due = task.dueAt ? `\n🗓 ${formatDue(task.dueAt, task.userTimezone)}` : '';
+  const repeats = task.recurrence ? ` · ${recurrenceLabel(task.recurrence)}` : '';
+  const due = task.dueAt ? `\n🗓 ${formatDue(task.dueAt, task.userTimezone)}${repeats}` : '';
   return (
     (await send(task.telegramChatId, `⏰ **Reminder:** ${task.content}${due}`, [
       [
@@ -153,8 +213,9 @@ export async function handleUpdate(update: any): Promise<void> {
     await send(chatId, 'Started a fresh conversation ✨');
     return;
   }
-  if (!text) {
-    await send(chatId, 'I can only read text messages here for now.');
+  const incoming = classifyMessage(msg);
+  if (incoming.kind === 'rejected') {
+    await send(chatId, incoming.reply);
     return;
   }
   if ((await hitRateLimit(`tg:${user.id}`, 300)) > 30) {
@@ -163,12 +224,42 @@ export async function handleUpdate(update: any): Promise<void> {
   }
 
   await tg('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+  let message = text;
+  let images: { mimeType: string; data: string }[] | undefined;
+  if (incoming.kind === 'audio') {
+    let heard: string;
+    try {
+      const file = await download(incoming.fileId, MAX_AUDIO_BYTES);
+      heard = await transcribe(file.bytes, incoming.filename ?? file.name, incoming.mimeType);
+    } catch (err) {
+      console.warn('[telegram] voice failed:', (err as Error).message);
+      await send(chatId, "Sorry, I couldn't process that recording. Please try again.");
+      return;
+    }
+    if (!heard) {
+      await send(chatId, "I couldn't hear anything in that recording.");
+      return;
+    }
+    const echo = heard.length < LIMIT ? heard : `${heard.slice(0, LIMIT)}…`;
+    await tg('sendMessage', { chat_id: chatId, text: `🎙 “${echo}”` }).catch(() => {});
+    message = [text, heard].filter(Boolean).join('\n\n');
+  } else if (incoming.kind === 'image') {
+    try {
+      const file = await download(incoming.fileId, MAX_IMAGE_BYTES);
+      images = [{ mimeType: incoming.mimeType, data: Buffer.from(file.bytes).toString('base64') }];
+    } catch (err) {
+      console.warn('[telegram] photo failed:', (err as Error).message);
+      await send(chatId, "Sorry, I couldn't open that image. Please try again.");
+      return;
+    }
+  }
   let messageId: number | null = null;
   let reply = '';
   let lastEdit = 0;
   for await (const event of chatStream({
     user,
-    message: text.slice(0, 8000),
+    message: message.slice(0, 8000),
+    images,
     conversationId: user.telegramConversationId ?? undefined,
     channel: 'telegram',
   })) {
@@ -186,7 +277,10 @@ export async function handleUpdate(update: any): Promise<void> {
         ...(event.message.meta?.actions ?? []).map((a) => `▶ ${actionLabel(a)}: ${actionUrl(a)}`),
         ...(event.message.meta?.tasks ?? [])
           .filter((t) => !t.completedAt)
-          .map((t) => `⏰ ${t.content}${t.dueAt ? ` — ${formatDue(t.dueAt, user.timezone)}` : ''}`),
+          .map((t) => {
+            const repeats = t.recurrence ? ` · ${recurrenceLabel(t.recurrence)}` : '';
+            return `⏰ ${t.content}${t.dueAt ? ` — ${formatDue(t.dueAt, user.timezone)}${repeats}` : ''}`;
+          }),
       ];
       const full = [event.message.content, ...extras].join('\n\n');
       const parts = full.match(new RegExp(`[\\s\\S]{1,${LIMIT}}`, 'g')) ?? [full];
@@ -206,7 +300,9 @@ async function handleCallback(query: any): Promise<void> {
   if (!user || (await getTaskOwner(match[1])) !== user.id) return void (await answer('That task is not yours.'));
 
   const task = match[2] === 'c' ? await completeTaskById(match[1]) : await snoozeTaskById(match[1], 15);
-  const status = !task ? 'Already done or deleted' : match[2] === 'c' ? '✅ Done' : '💤 Snoozed 15 min';
+  const next = match[2] === 'c' && task?.recurrence && !task.completedAt && task.dueAt ? formatDue(task.dueAt, user.timezone) : null;
+  const done = next ? `✅ Done · next due ${next}` : '✅ Done';
+  const status = !task ? 'Already done or deleted' : match[2] === 'c' ? done : '💤 Snoozed 15 min';
   await answer(status);
   await tg('editMessageReplyMarkup', {
     chat_id: chatId,

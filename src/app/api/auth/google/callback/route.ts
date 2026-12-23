@@ -84,8 +84,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     if (!user) {
       const existing = await getUserByEmail(email);
       if (existing) {
-        await linkGoogleId(existing.id, sub);
-        user = existing;
+        user = await linkGoogleId(existing.id, sub);
       } else {
         user = await createGoogleUser(email, typeof name === 'string' && name ? name.slice(0, 80) : email.split('@')[0], sub);
       }

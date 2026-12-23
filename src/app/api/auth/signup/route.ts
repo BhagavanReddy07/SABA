@@ -19,11 +19,15 @@ export const POST = handle(async (request: NextRequest) => {
     return badRequest('Password must be at least 8 characters');
   }
 
-  if (await getUserByEmail(email)) {
-    return NextResponse.json({ error: 'An account with this email already exists' }, { status: 409 });
-  }
+  const taken = () => NextResponse.json({ error: 'An account with this email already exists' }, { status: 409 });
+  if (await getUserByEmail(email)) return taken();
 
-  const user = await createUser(email, name.trim(), await bcrypt.hash(password, 10));
+  const passwordHash = await bcrypt.hash(password, 10);
+  const user = await createUser(email, name.trim(), passwordHash).catch((err: { code?: string }) => {
+    if (err.code === '23505') return null;
+    throw err;
+  });
+  if (!user) return taken();
   await setSessionCookie(user);
 
   // Reminder emails only go to verified addresses, so ask right away.

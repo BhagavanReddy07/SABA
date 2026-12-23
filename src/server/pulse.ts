@@ -4,12 +4,13 @@
 
 import { daysUntil, inDays, secondPerson } from '@/lib/format';
 import {
+  advanceMissedOccurrences,
+  claimDueTasks,
   cleanupRateLimits,
   countRemindersSentToday,
   deletePushSubscription,
   listBriefCandidates,
   listConsolidationCandidates,
-  listDueTasks,
   listGoals,
   listMemories,
   listPushSubscriptions,
@@ -36,13 +37,18 @@ async function pushToUser(userId: string, payload: PushPayload): Promise<boolean
   return delivered;
 }
 
-export async function deliverReminders(baseUrl: string): Promise<{ due: number; sent: number; failed: number }> {
-  const due = await listDueTasks();
+export async function deliverReminders(
+  baseUrl: string,
+  deadline: number
+): Promise<{ due: number; sent: number; failed: number }> {
+  await advanceMissedOccurrences();
+  const due = await claimDueTasks();
   const emailsToday = new Map<string, number>();
   let sent = 0;
   let failed = 0;
 
   for (const task of due) {
+    if (Date.now() > deadline) break;
     let attempted = false;
     let delivered = false;
 
@@ -82,7 +88,7 @@ export async function deliverReminders(baseUrl: string): Promise<{ due: number; 
 
     // Retry transient failures on the next run, but give up on a reminder a day late (bad address etc.).
     const stale = task.dueAt !== null && Date.now() - Date.parse(task.dueAt) > 86_400_000;
-    if (delivered || !attempted || stale) await markTaskReminded(task.id);
+    if (delivered || !attempted || stale) await markTaskReminded(task.id, task.dueAt);
     if (delivered) sent++;
     else if (attempted) failed++;
   }
@@ -174,7 +180,7 @@ export async function runConsolidation(deadline: number): Promise<number> {
 
 export async function cronTick(baseUrl: string) {
   const deadline = Date.now() + 40_000;
-  const reminders = await deliverReminders(baseUrl);
+  const reminders = await deliverReminders(baseUrl, deadline);
   const briefs = await sendBriefs(baseUrl, deadline).catch((err) => {
     console.error('[cron/brief]', err);
     return 0;

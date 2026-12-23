@@ -79,6 +79,18 @@ CREATE INDEX IF NOT EXISTS idx_tasks_user
 
 -- Email reminders: when the reminder email was last sent (NULL = not yet / re-send after snooze).
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reminded_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS remind_claimed_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recurrence TEXT;
+ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_recurrence_check;
+ALTER TABLE tasks ADD CONSTRAINT tasks_recurrence_check
+  CHECK (recurrence IN ('daily', 'weekdays', 'weekly', 'biweekly', 'monthly', 'quarterly', 'yearly'));
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recur_start TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recur_timezone TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS next_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_tasks_due
+  ON tasks (due_at) WHERE completed_at IS NULL AND reminded_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_next
+  ON tasks (next_at) WHERE recurrence IS NOT NULL AND completed_at IS NULL;
 -- IANA timezone captured from the browser, used to format times in reminder emails.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone TEXT;
 -- Google sign-in: such accounts have no password; google_id is Google's stable "sub" claim.

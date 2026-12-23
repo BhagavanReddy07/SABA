@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Brain, CalendarHeart, ExternalLink, FileText, History, Loader2, Orbit, Plus, Trash2, Upload, X } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { Brain, CalendarHeart, ExternalLink, FileText, History, Loader2, Orbit, Pencil, Plus, Trash2, Upload, X } from 'lucide-react';
+import { useModal } from '@/components/ui/use-modal';
 import type { Doc, Memory, MemoryCategory } from '@/lib/types';
 
 const CATEGORY_STYLE: Record<MemoryCategory, string> = {
@@ -20,7 +21,8 @@ type Props = {
   /** Current and past (superseded/retired) memories. */
   memories: Memory[];
   onAddMemory: (content: string, category: MemoryCategory) => Promise<void> | void;
-  onForget: (id: string) => Promise<void> | void;
+  onForget: (id: string) => Promise<boolean>;
+  onEditMemory: (id: string, content: string) => Promise<boolean>;
   onOpenSource: (conversationId: string, messageId: string | null) => void;
   onOpenGalaxy: () => void;
   documents: Doc[];
@@ -38,6 +40,7 @@ export function MemoryDialog({
   memories,
   onAddMemory,
   onForget,
+  onEditMemory,
   onOpenSource,
   onOpenGalaxy,
   documents,
@@ -51,14 +54,12 @@ export function MemoryDialog({
   const [filter, setFilter] = useState<(typeof FILTERS)[number]>('all');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  useModal(dialogRef, open, onClose);
 
   const current = useMemo(() => memories.filter((m) => !m.validTo), [memories]);
   // Predecessor chains: a fact's history is every older fact that (transitively) points at it.
@@ -78,10 +79,18 @@ export function MemoryDialog({
     await onAddMemory(trimmed, category);
   };
 
+  const saveEdit = async () => {
+    if (!editing || saving || !editing.text.trim()) return;
+    setSaving(true);
+    const saved = await onEditMemory(editing.id, editing.text.trim());
+    setSaving(false);
+    if (saved) setEditing(null);
+  };
+
   const visible = filter === 'all' ? current : current.filter((m) => m.category === filter);
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="memory-title">
+    <div ref={dialogRef} className="fixed inset-0 z-[60] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="memory-title">
       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} aria-hidden />
       <div className="animate-fade-up glass-deep relative flex max-h-[85vh] w-full max-w-xl flex-col rounded-2xl bg-surface/95 p-5">
         <div className="mb-4 flex items-center justify-between gap-2">
@@ -187,7 +196,33 @@ export function MemoryDialog({
                               {'●'.repeat(Math.ceil(m.importance / 4))}
                             </span>
                           </div>
-                          <p className="mt-1.5 text-xs leading-relaxed text-slate-300">{m.content}</p>
+                          {editing?.id === m.id ? (
+                            <div className="mt-1.5 flex items-center gap-2">
+                              <input
+                                autoFocus
+                                value={editing.text}
+                                onChange={(e) => setEditing({ id: m.id, text: e.target.value })}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') void saveEdit();
+                                  if (e.key === 'Escape') {
+                                    e.stopPropagation();
+                                    setEditing(null);
+                                  }
+                                }}
+                                maxLength={500}
+                                aria-label="Correct this memory"
+                                className="input-dark !py-1.5 text-xs"
+                              />
+                              <button onClick={() => void saveEdit()} disabled={saving} className="btn-primary !px-3 !py-1.5 text-xs">
+                                Save
+                              </button>
+                              <button onClick={() => setEditing(null)} className="btn-ghost !px-3 !py-1.5 text-xs">
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <p className="mt-1.5 text-xs leading-relaxed text-slate-300">{m.content}</p>
+                          )}
                           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500">
                             {m.sourceConversationId ? (
                               <button
@@ -211,6 +246,15 @@ export function MemoryDialog({
                             )}
                           </div>
                         </div>
+                        {m.category !== 'summary' && editing?.id !== m.id && (
+                          <button
+                            onClick={() => setEditing({ id: m.id, text: m.content })}
+                            className="btn-icon !p-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+                            aria-label={`Correct: ${m.content}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         {confirm === m.id ? (
                           <button
                             onClick={async () => {

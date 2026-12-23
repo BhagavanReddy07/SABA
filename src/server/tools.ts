@@ -4,6 +4,7 @@
 
 import type { DeepLinkAction, Memory, MemoryCategory, MemorySource, SourceItem, Task } from '@/lib/types';
 import { streakDays } from '@/lib/goals';
+import { asRecurrence, instantAt, recurrenceLabel, RECURRENCES } from '@/lib/recurrence';
 import type { ToolCall, ToolSpec } from './llm';
 import { addGoalLog, createTask, listGoals, listTasks, recentSimilarReminders, setTaskCompleted } from './db';
 import { addManualMemory, findFacts, forgetMemories, overlap, searchMemory, tokens, type Defer } from './memory';
@@ -36,7 +37,7 @@ export type ToolContext = {
 
 // Explicit "remember" intent. Implicit facts are learned by reconcile after the reply, so a model
 // eagerly calling remember on its own adds nothing but run-on, unsourced memories.
-const EXPLICIT_REMEMBER = /(remember|don'?t forget|note (that|this|down)|save (this|that)|keep in mind|make a note)/i;
+const EXPLICIT_REMEMBER = /\b(remember|don'?t forget|note (that|this|down)|save (this|that)|keep in mind|make a note)\b/i;
 
 export type ToolResult = { ok: boolean; content: string; summary?: string };
 type Args = Record<string, unknown>;
@@ -53,10 +54,16 @@ export function formatWhen(iso: string, timeZone: string): string {
   }
 }
 
+export function parseWhen(value: string, timeZone: string): number {
+  if (!/\dT?\s?\d{1,2}:\d{2}/.test(value)) return NaN;
+  return /(z|[+-]\d{2}:?\d{2})$/i.test(value) ? Date.parse(value) : instantAt(Date.parse(`${value.replace(' ', 'T')}Z`), timeZone);
+}
+
 /** Same reminder worded slightly differently ("Call mom" / "call my mom")? */
 export function sameWording(a: string, b: string): boolean {
-  const x = a.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').trim();
-  const y = b.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').trim();
+  const x = a.toLowerCase().replace(/[^\p{L}\p{M}\p{N} ]/gu, '').trim();
+  const y = b.toLowerCase().replace(/[^\p{L}\p{M}\p{N} ]/gu, '').trim();
+  if (!x || !y) return a.trim() === b.trim();
   if (x === y || x.includes(y) || y.includes(x)) return true;
   const wx = new Set(x.split(/\s+/));
   const wy = new Set(y.split(/\s+/));
@@ -120,6 +127,28 @@ export function describeSource(s: MemorySource): string {
       return `(${s.name}${s.page ? `, p.${s.page}` : ''}) ${s.content}`;
   }
 }
+
+function citable(ctx: ToolContext, items: SourceItem[]): string {
+  return items
+    .map((item) => {
+      let source = ctx.sources.find((s) => sameSource(s, item));
+      if (!source) {
+        source = { ...item, ref: nextRef(ctx.sources, item.kind) } as MemorySource;
+        ctx.sources.push(source);
+      }
+      return `[${source.ref}] ${describeSource(source)}`;
+    })
+    .join('\n');
+}
+
+const factItem = (f: Memory): SourceItem => ({
+  kind: 'fact',
+  id: f.id,
+  content: f.content,
+  category: f.category,
+  conversationId: f.sourceConversationId,
+  messageId: f.sourceMessageId,
+});
 
 const TOOLS: Tool[] = [
   {
@@ -196,12 +225,13 @@ const TOOLS: Tool[] = [
   {
     name: 'create_reminder',
     description:
-      "Only when the user asks to be reminded or to add a task/to-do — never on your own initiative (dates they mention are tracked automatically). due_at: ISO 8601 with the user's UTC offset from their local time; omit if no time given.",
+      "Only when the user asks to be reminded or to add a task/to-do — never on your own initiative (dates they mention are tracked automatically). due_at: ISO 8601 with the user's UTC offset from their local time; omit if no time given. For repeating reminders set repeat, with due_at as the first occurrence; for several weekdays create one weekly reminder per day.",
     parameters: {
       type: 'object',
       properties: {
         content: { type: 'string', description: 'Short imperative, e.g. "Call mom"' },
         due_at: { type: 'string' },
+        repeat: { type: 'string', enum: RECURRENCES },
         priority: { type: 'string', enum: ['low', 'medium', 'high'] },
       },
       required: ['content'],
@@ -212,8 +242,8 @@ const TOOLS: Tool[] = [
       if (!content) return { ok: false, content: 'content is required.' };
       let dueAt: string | null = null;
       if (str(a.due_at)) {
-        const t = Date.parse(str(a.due_at));
-        if (Number.isNaN(t)) return { ok: false, content: 'due_at is not a valid ISO 8601 date-time. Recompute it.' };
+        const t = parseWhen(str(a.due_at), ctx.timezone);
+        if (Number.isNaN(t)) return { ok: false, content: 'due_at must be an ISO 8601 date with a time, e.g. 2026-05-03T18:00:00+05:30. If the user gave no time, ask or use 09:00.' };
         if (t < Date.now() - 60_000) {
           return {
             ok: false,
@@ -223,7 +253,12 @@ const TOOLS: Tool[] = [
         if (t > Date.now() + 5 * 365 * 86_400_000) return { ok: false, content: 'due_at is over 5 years away — double-check it.' };
         dueAt = new Date(t).toISOString();
       }
-      const dupe = (await recentSimilarReminders(ctx.userId, dueAt)).find((t) => sameWording(t.content, content));
+      const recurrence = asRecurrence(str(a.repeat));
+      if (str(a.repeat) && !recurrence) return { ok: false, content: `repeat must be one of: ${RECURRENCES.join(', ')}. Nothing was created.` };
+      if (recurrence && !dueAt) return { ok: false, content: 'A repeating reminder needs due_at for its first occurrence — ask the user what time.' };
+      const dupe = (await recentSimilarReminders(ctx.userId, dueAt)).find(
+        (t) => t.recurrence === recurrence && sameWording(t.content, content)
+      );
       if (dupe) {
         return {
           ok: true,
@@ -232,10 +267,18 @@ const TOOLS: Tool[] = [
         };
       }
       const priority = (['low', 'medium', 'high'] as const).find((p) => p === a.priority) ?? 'medium';
-      const task = await createTask(ctx.userId, { content, kind: dueAt ? 'reminder' : 'task', priority, dueAt });
+      const task = await createTask(ctx.userId, {
+        content,
+        kind: dueAt ? 'reminder' : 'task',
+        priority,
+        dueAt,
+        recurrence,
+        timezone: ctx.timezone,
+      });
+      const repeats = recurrence ? `, repeating ${recurrenceLabel(recurrence).toLowerCase()}` : '';
       ctx.tasks.push(task);
       return dueAt
-        ? { ok: true, content: `Reminder "${content}" set for ${formatWhen(dueAt, ctx.timezone)}; the user gets notified then.`, summary: formatWhen(dueAt, ctx.timezone) }
+        ? { ok: true, content: `Reminder "${content}" set for ${formatWhen(dueAt, ctx.timezone)}${repeats}; the user gets notified then.`, summary: `${formatWhen(dueAt, ctx.timezone)}${repeats}` }
         : { ok: true, content: `Task "${content}" added to the list (no time given, so no notification).`, summary: 'added' };
     },
   },
@@ -250,7 +293,7 @@ const TOOLS: Tool[] = [
       const now = Date.now();
       const lines = list.map((t, i) => {
         ctx.taskRefs.set(`T${i + 1}`, t);
-        const due = t.dueAt ? ` — due ${formatWhen(t.dueAt, ctx.timezone)}${!t.completedAt && Date.parse(t.dueAt) < now ? ' (overdue)' : ''}` : '';
+        const due = t.dueAt ? ` — due ${formatWhen(t.dueAt, ctx.timezone)}${!t.completedAt && Date.parse(t.dueAt) < now ? ' (overdue)' : ''}${t.recurrence ? `, ${recurrenceLabel(t.recurrence).toLowerCase()}` : ''}` : '';
         return `T${i + 1}: ${t.content}${due}${t.completedAt ? ' [done]' : ''}${t.priority === 'high' ? ' [high priority]' : ''}`;
       });
       return { ok: true, content: lines.join('\n'), summary: `${list.length} task${list.length === 1 ? '' : 's'}` };
@@ -275,7 +318,8 @@ const TOOLS: Tool[] = [
       const done = await setTaskCompleted(task.id, ctx.userId, true);
       if (!done) return { ok: false, content: 'That task no longer exists.' };
       ctx.tasks.push(done);
-      return { ok: true, content: `Marked "${done.content}" as done.`, summary: done.content };
+      const next = done.recurrence && done.dueAt ? ` It repeats — next on ${formatWhen(done.dueAt, ctx.timezone)}.` : '';
+      return { ok: true, content: `Marked "${done.content}" as done.${next}`, summary: done.content };
     },
   },
   {
@@ -295,7 +339,7 @@ const TOOLS: Tool[] = [
     label: () => 'Saving to memory',
     async run(a, ctx) {
       if (ctx.incognito) return { ok: false, content: 'This is an incognito chat — nothing is saved to memory. Tell the user.' };
-      if (ctx.channel === 'chat' && !EXPLICIT_REMEMBER.test(ctx.userMessage) && !/[^ -]/.test(ctx.userMessage)) {
+      if (ctx.channel === 'chat' && !EXPLICIT_REMEMBER.test(ctx.userMessage) && !/[^\x00-\x7f]/.test(ctx.userMessage)) {
         return { ok: false, content: 'Not saved: only use remember when the user explicitly asks. Facts they mention are learned automatically — do not mention saving.' };
       }
       const fact = str(a.fact, 300);
@@ -325,7 +369,19 @@ const TOOLS: Tool[] = [
         .filter((s): s is Extract<MemorySource, { kind: 'fact' }> => s.kind === 'fact' && refs.includes(s.ref))
         .map((s) => ({ id: s.id, content: s.content }));
       if (!targets.length && str(a.description)) {
-        targets = (await findFacts(ctx.userId, str(a.description))).map((m) => ({ id: m.id, content: m.content }));
+        const { exact, candidates } = await findFacts(ctx.userId, str(a.description));
+        if (exact) targets = [{ id: exact.id, content: exact.content }];
+        else if (candidates.length) {
+          const next =
+            ctx.channel === 'mcp'
+              ? "call forget again with that memory's exact text as the description"
+              : 'call forget again with only the refs the user means';
+          return {
+            ok: false,
+            content: `Nothing deleted yet. Possible matches:\n${citable(ctx, candidates.map(factItem))}\nIf it is clear which one the user means, ${next}; otherwise ask them.`,
+            summary: 'several matches',
+          };
+        }
       }
       if (!targets.length) {
         return { ok: false, content: 'No matching memory found — nothing was deleted. Tell the user so (they can also check Settings → Memory).' };
@@ -351,15 +407,7 @@ const TOOLS: Tool[] = [
     async run(a, ctx) {
       const items = await searchMemory(ctx.userId, str(a.query, 300));
       if (!items.length) return { ok: true, content: 'Nothing relevant found in memory.', summary: 'no results' };
-      const lines = items.map((item) => {
-        let source = ctx.sources.find((s) => sameSource(s, item));
-        if (!source) {
-          source = { ...item, ref: nextRef(ctx.sources, item.kind) } as MemorySource;
-          ctx.sources.push(source);
-        }
-        return `[${source.ref}] ${describeSource(source)}`;
-      });
-      return { ok: true, content: `${lines.join('\n')}\nCite these refs when you use them.`, summary: `${items.length} found` };
+      return { ok: true, content: `${citable(ctx, items)}\nCite these refs when you use them.`, summary: `${items.length} found` };
     },
   },
   {

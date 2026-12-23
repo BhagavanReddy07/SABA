@@ -32,8 +32,8 @@ export const DELETE = handle(async (_request: NextRequest, { params }: Params) =
   const user = await requireUser();
   const { id } = await params;
   if (!isUuid(id)) return notFound();
-  const messageIds = await deleteConversation(id, user.id);
+  const vectorIds = await deleteConversation(id, user.id);
   await dropWindow(id);
-  await removeVectors(messageIds);
+  await removeVectors(vectorIds);
   return NextResponse.json({ ok: true });
 });

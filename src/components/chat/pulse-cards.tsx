@@ -33,9 +33,9 @@ export function PulseCards({ user, tasks, memories, goals, onPrefill, onOpenTask
     const today = new Date().toLocaleDateString('en-CA');
     const now = Date.now();
 
-    const due = tasks.filter(
-      (t) => !t.completedAt && t.dueAt && (Date.parse(t.dueAt) < now || new Date(t.dueAt).toLocaleDateString('en-CA') === today)
-    );
+    const due = tasks
+      .filter((t) => !t.completedAt && t.dueAt && (Date.parse(t.dueAt) < now || new Date(t.dueAt).toLocaleDateString('en-CA') === today))
+      .sort((a, b) => Date.parse(a.dueAt!) - Date.parse(b.dueAt!));
     if (due.length) {
       const overdue = due.filter((t) => Date.parse(t.dueAt!) < now).length;
       out.push({

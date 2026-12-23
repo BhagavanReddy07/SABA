@@ -35,8 +35,8 @@ history kept), and the whole memory can be explored as a **3D galaxy**.
 - **It acts — truthfully.** Native tool calling plays music, drafts emails/WhatsApps, gets
   directions, sets reminders, checks the weather, converts currency and does exact math. Confirmations
   come from tool results, so SABA can't say "done" when nothing happened.
-- **It reaches out first.** Reminders arrive by email, Telegram or push notification with
-  **Done / Snooze** buttons; an opt-in **morning brief** at 8 AM your time covers today's tasks,
+- **It reaches out first.** Reminders, one-off or repeating, arrive by email, Telegram or push
+  notification with **Done / Snooze** buttons; an opt-in **morning brief** at 8 AM your time covers today's tasks,
   birthdays coming up and a goal check-in.
 - **Your memory, everywhere.** Talk to the same SABA on **Telegram**, plug your memory into
   **Claude Desktop, Cursor or VS Code via MCP**, and install it as an app (PWA).
@@ -77,15 +77,15 @@ leaderboard. Latency is full-reply time on free tiers.
 | --- | --- |
 | **Chat** | Streaming replies · stop, regenerate, edit-and-resend · image understanding · Markdown · share a read-only link · export to Markdown · search every message (full-text + meaning, fused with Reciprocal Rank Fusion) · Ctrl+K · mobile drawer · light/dark/system themes |
 | **Voice** | Voice input · read-aloud · **Talk mode** (hands-free loop with barge-in and an audio-reactive orb) · 15 languages incl. Hindi, Telugu, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati — memories are stored in English, so what you say in one language is recalled in all |
-| **Memory** | 3 tiers with graceful degradation · reconcile (add/update/delete) with history · scored recall (relevance + importance + recency) · nightly consolidation + conversation summaries · citations with provenance · memory trace · Memory panel · Memory Galaxy · "remember that…" / "forget that…" in chat · undo on every "🧠 Learned" toast · incognito chats |
-| **Documents** | Drop in a PDF, notes, Markdown, CSV or JSON — chunked by page, full-text indexed and embedded; answers cite the document and page |
-| **Tools** | `open_link` (YouTube autoplay, Spotify, Maps, directions, Google, Wikipedia) · `compose` (email, WhatsApp, SMS, call) · reminders & tasks (create, list, complete) · `remember` / `forget` / `search_memory` · `log_goal` · `lookup` (weather, Wikipedia, web search, currency, exact math, date math) · Google Calendar (read/add) |
+| **Memory** | 3 tiers with graceful degradation · reconcile (add/update/delete) with history · scored recall (relevance + importance + recency) · nightly consolidation + conversation summaries · citations with provenance · memory trace · Memory panel · Memory Galaxy · "remember that…" / "forget that…" in chat · undo on every "🧠 Learned" toast · correct a fact in place · incognito chats |
+| **Documents** | Drop in a PDF (scans too, with a Gemini key), notes, Markdown, CSV or JSON — chunked by page, full-text indexed and embedded; answers cite the document and page |
+| **Tools** | `open_link` (YouTube autoplay, Spotify, Maps, directions, Google, Wikipedia) · `compose` (email, WhatsApp, SMS, call) · reminders & tasks (create, list, complete; repeat daily, on weekdays, every 1 or 2 weeks, every 1 or 3 months, or yearly) · `remember` / `forget` / `search_memory` · `log_goal` · `lookup` (weather, Wikipedia, web search, currency, exact math, date math) · Google Calendar (read/add) |
 | **Proactive** | Reminders by email / Telegram / web push with Done & Snooze · morning brief · birthday & anniversary nudges · goal check-ins · "Since we last talked…" cards |
 | **Goals** | Goals panel with streaks and weekly check-ins; "ran 5k today" logs progress automatically |
-| **Integrations** | Telegram bot · MCP server (personal access tokens) · Google Calendar · installable PWA with push · add reminders to Google Calendar or any calendar (.ics) |
-| **Account & safety** | Email verification · password reset · Google sign-in · sign out of all devices · export all data (JSON) · delete account (including vectors) · rate limits on auth, chat, uploads and MCP · signed, purpose-scoped tokens |
+| **Integrations** | Telegram bot (text, voice notes, photos) · MCP server (personal access tokens) · Google Calendar · installable PWA with push · add reminders to Google Calendar or any calendar (.ics) |
+| **Account & safety** | Email verification · password reset · Google sign-in · sign out of all devices · export all data (JSON) · delete account (including vectors) · rate limits on auth, chat, uploads and MCP · signed, purpose-scoped tokens · security headers |
 | **Fun** | **SABA Wrapped** — a monthly or yearly recap card you can download or share |
-| **Ops** | `/stats` observability · one cron job runs everything · CI (typecheck, lint, unit tests, build, browser smoke test) |
+| **Ops** | `/stats` observability · one cron job runs everything · CI (typecheck, lint, unit tests, build, database tests, browser smoke test) |
 
 **Stack:** Next.js 15 (App Router) · TypeScript · PostgreSQL + pgvector · Redis · Pinecone ·
 Groq · Gemini · Tailwind CSS — **12 runtime dependencies**. No ORM, no auth library, no AI SDK,
@@ -190,7 +190,7 @@ Recommended: **Vercel + Neon** (both free).
 | --- | --- |
 | Email (reminders, brief, verification, reset) | [Brevo](https://app.brevo.com) free tier: verify a sender, then set `BREVO_API_KEY` and `BREVO_FROM`. |
 | Google sign-in + Calendar | OAuth Web client in Google Cloud Console; redirect URI `https://<your-app>/api/auth/google/callback`; set `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`. Calendar uses the `calendar.events` scope (testing mode allows 100 users; public launch needs Google's verification). |
-| Telegram | Create a bot with [@BotFather](https://t.me/BotFather), set `TELEGRAM_BOT_TOKEN`, deploy, then open `https://<your-app>/api/telegram/setup?key=<CRON_SECRET>` once. Users connect from Settings → Connections. |
+| Telegram | Create a bot with [@BotFather](https://t.me/BotFather), set `TELEGRAM_BOT_TOKEN`, deploy, then open `https://<your-app>/api/telegram/setup?key=<CRON_SECRET>` once. Users connect from Settings → Connections. Voice notes need `GROQ_API_KEY`, photos need `GEMINI_API_KEY`. |
 | Web push | `npm run vapid`, then set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`. Users enable it in Settings → Notifications (iOS: after "Add to Home Screen"). |
 | Web search tool | `TAVILY_API_KEY` or `BRAVE_API_KEY` (free tiers). |
 | Local / private mode | `OLLAMA_URL` (+ `OLLAMA_CHAT_MODEL`, `OLLAMA_EMBED_MODEL=nomic-embed-text`) with pgvector — nothing leaves your machine. |
@@ -216,6 +216,7 @@ Tools exposed: `search_memory`, `remember`, `forget`, `list_tasks`, `create_remi
 | `npm run db:reset` | ⚠ drop all tables and recreate them empty |
 | `npm run typecheck` · `npm run lint` | TypeScript · ESLint |
 | `npm test` | unit tests (`node:test` via tsx) |
+| `npm run test:db` | database tests (needs `TEST_DATABASE_URL`, a disposable database — see [CONTRIBUTING.md](CONTRIBUTING.md)) |
 | `npm run test:e2e` | browser smoke test (Playwright) |
 | `npm run eval` | SABA Bench (needs `EVAL_KEY` on the server and in the shell) |
 | `npm run vapid` | generate web-push keys |
@@ -235,7 +236,7 @@ src/
 │   ├── chat/      messages · composer · sidebar · tasks-panel · pulse-cards · talk-mode · wrapped-dialog
 │   ├── settings/  settings-dialog · memory-dialog · memory-galaxy · theme-slider
 │   └── stats/ · ui/ · landing/
-├── lib/           shared types, citations, deep links, calendar export, SSE reader, prefs
+├── lib/           shared types, citations, deep links, calendar export, recurrence, SSE reader, prefs
 └── server/
     ├── assistant.ts       recall → generate (tool loop) → remember; citations; metrics
     ├── llm.ts             Groq / Gemini / Ollama chain: streaming, tool calls, vision, embeddings
@@ -243,8 +244,9 @@ src/
     ├── memory/            index.ts (recall, reconcile, search) · working.ts (Tier 1) · vectors.ts (Tier 3) · consolidate.ts (sleep)
     ├── db.ts              all SQL (Tier 2 + everything else)
     ├── pulse.ts           the cron tick: reminders, briefs, consolidation
-    ├── email.ts · push.ts · telegram.ts · documents.ts · tokens.ts · auth.ts · http.ts
+    ├── email.ts · push.ts · telegram.ts · speech.ts · documents.ts · tokens.ts · auth.ts · http.ts
 scripts/   init.sql · db.mjs · vapid.mjs · eval/ (SABA Bench)
+tests/db/  tests that run against a real Postgres
 e2e/       Playwright smoke test
 ```
 
@@ -268,7 +270,7 @@ e2e/       Playwright smoke test
 ## Contributing
 
 Contributions are welcome! Fork → branch → PR → owner review → merge to `main` auto-deploys. Every PR
-gets a Vercel preview and must pass CI (typecheck, lint, unit tests, build, browser smoke test).
+gets a Vercel preview and must pass CI (typecheck, lint, unit tests, build, database tests, browser smoke test).
 See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Troubleshooting
