@@ -13,6 +13,7 @@ import type {
   MemoryUpdate,
   Message,
   PublicConfig,
+  Recurrence,
   Task,
   ToolStep,
   User,
@@ -65,6 +66,10 @@ function upsertTasks(prev: Task[], changed: Task[]): Task[] {
   return [...changed.filter((t) => !prev.some((p) => p.id === t.id)), ...prev.map((p) => (ids.has(p.id) ? changed.find((t) => t.id === p.id)! : p))];
 }
 
+function reinsert<T extends { id: string }>(list: T[], item: T, index: number): T[] {
+  return list.some((x) => x.id === item.id) ? list : [...list.slice(0, index), item, ...list.slice(index)];
+}
+
 function upsertStep(steps: ToolStep[], step: ToolStep): ToolStep[] {
   return steps.some((s) => s.id === step.id) ? steps.map((s) => (s.id === step.id ? step : s)) : [...steps, step];
 }
@@ -83,6 +88,7 @@ export default function ChatPage() {
   const [uploading, setUploading] = useState(false);
   const [thinking, setThinking] = useState(false); // waiting for the first token
   const [streaming, setStreaming] = useState(false); // generation in flight
+  const [finalReply, setFinalReply] = useState('');
   const [failed, setFailed] = useState<{ text: string; attachments: Attachment[]; replace: boolean; error: string } | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -104,6 +110,9 @@ export default function ChatPage() {
   activeIdRef.current = activeId;
   const abortRef = useRef<AbortController | null>(null);
   const sessionLost = useRef(false);
+  const viewRef = useRef(0);
+  const [unreachable, setUnreachable] = useState(false);
+  const [bootAttempt, setBootAttempt] = useState(0);
 
   const prefillComposer = useCallback((text: string) => setPrefill({ text, nonce: Date.now() }), []);
 
@@ -112,15 +121,32 @@ export default function ChatPage() {
     if (data) setGoals(data.goals);
   }, []);
 
+  const request = useCallback(
+    async (url: string, init: RequestInit, failure: string, restore?: () => void) => {
+      const res = await fetch(url, init).catch(() => null);
+      if (res?.ok) return res;
+      const data = res && res.status < 500 ? await res.json().catch(() => null) : null;
+      restore?.();
+      toast({ text: data?.error ?? failure, tone: 'error' });
+      return null;
+    },
+    [toast]
+  );
+
   // --- Bootstrap: auth check, data, and deep links (?q=, ?verified=, ?calendar=) ---
   useEffect(() => {
     (async () => {
-      const me = await fetch('/api/auth/me');
-      if (!me.ok) {
+      const me = await fetch('/api/auth/me').catch(() => null);
+      if (me?.status === 401) {
         router.replace('/login');
         return;
       }
-      setUser((await me.json()).user);
+      const session = me?.ok ? await me.json().catch(() => null) : null;
+      if (!session) {
+        setUnreachable(true);
+        return;
+      }
+      setUser(session.user);
       // The tasks panel overlays the chat below 1024px — start closed there.
       setPanelOpen(window.matchMedia('(min-width: 1024px)').matches);
 
@@ -148,11 +174,14 @@ export default function ChatPage() {
       if (params.get('calendar') === 'failed') toast({ text: 'Couldn’t connect Google Calendar — please try again.', tone: 'error' });
       if ([...params.keys()].length) window.history.replaceState(null, '', '/chat');
     })();
-  }, [router, prefillComposer, toast]);
+  }, [router, prefillComposer, toast, bootAttempt]);
 
   const newChat = useCallback(() => {
+    viewRef.current++;
+    activeIdRef.current = null;
     setActiveId(null);
     setMessages([]);
+    setThinking(false);
     setFailed(null);
     setEditing(false);
     setHighlightId(null);
@@ -202,9 +231,11 @@ export default function ChatPage() {
 
   const selectConversation = useCallback(
     async (id: string) => {
+      viewRef.current++;
       activeIdRef.current = id;
       setActiveId(id);
       setMessages([]);
+      setThinking(false);
       setFailed(null);
       setEditing(false);
       setDrawerOpen(false);
@@ -229,29 +260,42 @@ export default function ChatPage() {
   );
 
   const deleteConversation = async (id: string) => {
+    const index = conversations.findIndex((c) => c.id === id);
+    const removed = conversations[index];
+    const wasActive = activeId === id;
     setConversations((prev) => prev.filter((c) => c.id !== id));
-    if (activeId === id) newChat();
-    await fetch(`/api/conversations/${id}`, { method: 'DELETE' });
+    if (wasActive) newChat();
+    const view = viewRef.current;
+    await request(`/api/conversations/${id}`, { method: 'DELETE' }, 'Couldn’t delete that conversation.', () => {
+      if (!removed) return;
+      setConversations((prev) => reinsert(prev, removed, index));
+      if (wasActive && viewRef.current === view) void selectConversation(id);
+    });
   };
 
   const renameConversation = async (id: string, title: string) => {
+    const previous = conversations.find((c) => c.id === id)?.title;
     setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, title } : c)));
-    await fetch(`/api/conversations/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title }),
-    });
+    await request(
+      `/api/conversations/${id}`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }) },
+      'Couldn’t rename that conversation.',
+      () => setConversations((prev) => prev.map((c) => (c.id === id && c.title === title ? { ...c, title: previous ?? title } : c)))
+    );
   };
 
   // --- Memory ---
   const forgetMemory = useCallback(async (id: string, undo = false) => {
-    await fetch(`/api/memories/${id}${undo ? '?undo=1' : ''}`, { method: 'DELETE' });
+    const res = await request(`/api/memories/${id}${undo ? '?undo=1' : ''}`, { method: 'DELETE' }, 'Couldn’t forget that. Please try again.');
+    if (!res) return false;
     setMemories((prev) =>
       prev
         .filter((m) => m.id !== id)
         .map((m) => (undo && m.supersededBy === id ? { ...m, validTo: null, supersededBy: null } : m))
     );
-  }, []);
+    void refreshGoals();
+    return true;
+  }, [request, refreshGoals]);
 
   const applyMemoryUpdate = useCallback(
     (update: MemoryUpdate) => {
@@ -284,17 +328,29 @@ export default function ChatPage() {
   );
 
   const addMemory = async (content: string, category: MemoryCategory) => {
-    const res = await fetch('/api/memories', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content, category }),
-    });
-    if (res.ok) {
-      const { memory } = await res.json();
-      // The server returns the existing row for duplicates — don't list it twice.
-      setMemories((prev) => [memory, ...prev.filter((m) => m.id !== memory.id)]);
-      if (category === 'goal') void refreshGoals();
-    }
+    const res = await request(
+      '/api/memories',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, category }) },
+      'Couldn’t save that memory.'
+    );
+    if (!res) return;
+    const { memory } = await res.json();
+    // The server returns the existing row for duplicates — don't list it twice.
+    setMemories((prev) => [memory, ...prev.filter((m) => m.id !== memory.id)]);
+    if (category === 'goal') void refreshGoals();
+  };
+
+  const editMemory = async (id: string, content: string) => {
+    const res = await request(
+      `/api/memories/${id}`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) },
+      'Couldn’t save that change.'
+    );
+    if (!res) return false;
+    const { memory }: { memory: Memory } = await res.json();
+    setMemories((prev) => prev.map((m) => (m.id === id ? memory : m)));
+    if (memory.category === 'goal') void refreshGoals();
+    return true;
   };
 
   // --- Chat (SSE streaming) ---
@@ -315,9 +371,14 @@ export default function ChatPage() {
     setMessages((prev) => [...(replace ? dropLastTurn(prev) : prev), optimistic]);
     setThinking(true);
     setStreaming(true);
+    setFinalReply('');
     const controller = new AbortController();
     abortRef.current = controller;
     let gotDone = false;
+    const view = viewRef.current;
+    let conversationId = activeIdRef.current;
+    const attached = () => viewRef.current === view;
+    const viewing = () => attached() || (conversationId !== null && activeIdRef.current === conversationId);
 
     try {
       const res = await fetch('/api/chat', {
@@ -326,7 +387,7 @@ export default function ChatPage() {
         signal: controller.signal,
         body: JSON.stringify({
           message: text,
-          conversationId: activeIdRef.current ?? undefined,
+          conversationId: conversationId ?? undefined,
           incognito: !activeIdRef.current && incognitoNext,
           replaceLastTurn: replace || undefined,
           images: attachments.map(({ mimeType, data }) => ({ mimeType, data })),
@@ -348,9 +409,11 @@ export default function ChatPage() {
         switch (event.type) {
           case 'start': {
             const conv = event.conversation;
+            conversationId = conv.id;
+            setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
+            if (!attached()) break;
             activeIdRef.current = conv.id;
             setActiveId(conv.id);
-            setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
             setIncognitoNext(false);
             setMessages((prev) => [
               ...prev,
@@ -359,10 +422,12 @@ export default function ChatPage() {
             break;
           }
           case 'delta':
+            if (!attached()) break;
             setThinking(false);
             setMessages((prev) => prev.map((m) => (m.id === STREAMING_ID ? { ...m, content: m.content + event.text } : m)));
             break;
           case 'tool':
+            if (!attached()) break;
             setThinking(false);
             setMessages((prev) =>
               prev.map((m) => (m.id === STREAMING_ID ? { ...m, meta: { ...m.meta, tools: upsertStep(m.meta?.tools ?? [], event.step) } } : m))
@@ -371,16 +436,21 @@ export default function ChatPage() {
           case 'done': {
             gotDone = true;
             const { message, userMessage } = event;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === STREAMING_ID ? message : m.id === optimistic.id ? { ...userMessage, previews: optimistic.previews } : m
-              )
-            );
-            setThinking(false);
+            if (attached()) {
+              setFinalReply(message.content);
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === STREAMING_ID ? message : m.id === optimistic.id ? { ...userMessage, previews: optimistic.previews } : m
+                )
+              );
+              setThinking(false);
+            } else if (viewing()) {
+              void loadMessages(message.conversationId);
+            }
             setStreaming(false);
             // Auto-open the first web link; popup blockers may stop it, so the card stays clickable.
             const first = message.meta?.actions?.[0];
-            if (first && isWebLink(actionUrl(first))) window.open(actionUrl(first), '_blank', 'noopener');
+            if (viewing() && first && isWebLink(actionUrl(first))) window.open(actionUrl(first), '_blank', 'noopener');
             if (message.meta?.tasks?.length) setTasks((prev) => upsertTasks(prev, message.meta!.tasks!));
             break;
           }
@@ -398,23 +468,27 @@ export default function ChatPage() {
     } catch (err) {
       if (controller.signal.aborted && !gotDone) {
         // Stopped: keep what streamed. The server saved the turn — reload for the real ids.
-        setMessages((prev) =>
-          prev.map((m) => (m.id === STREAMING_ID ? { ...m, id: `local-${crypto.randomUUID()}`, meta: { ...m.meta, notice: 'Stopped' } } : m))
-        );
-        const cid = activeIdRef.current;
-        if (cid) setTimeout(() => void loadMessages(cid), 1500);
-      } else if (!gotDone) {
+        if (attached()) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === STREAMING_ID ? { ...m, id: `local-${crypto.randomUUID()}`, meta: { ...m.meta, notice: 'Stopped' } } : m))
+          );
+        }
+        const cid = conversationId;
+        if (cid && viewing()) setTimeout(() => void loadMessages(cid), 1500);
+      } else if (!gotDone && viewing()) {
         setFailed({ text, attachments, replace, error: (err as Error).message });
-        setMessages((prev) => prev.filter((m) => m.id !== STREAMING_ID && m.id !== optimistic.id));
+        if (attached()) setMessages((prev) => prev.filter((m) => m.id !== STREAMING_ID && m.id !== optimistic.id));
+        else if (conversationId) void loadMessages(conversationId);
       }
     } finally {
-      setThinking(false);
+      if (attached()) setThinking(false);
       setStreaming(false);
       if (abortRef.current === controller) abortRef.current = null;
     }
   };
 
-  const regenerate = () => {
+  const regenerateRef = useRef(() => {});
+  regenerateRef.current = () => {
     const lastUser = [...messages].reverse().find((m) => m.role === 'user');
     if (!lastUser) return;
     if (lastUser.meta?.images && !lastUser.previews?.length) {
@@ -422,11 +496,17 @@ export default function ChatPage() {
     }
     void send(lastUser.content, [], true);
   };
+  const regenerate = useCallback(() => regenerateRef.current(), []);
 
-  const editLast = (message: Message) => {
-    setEditing(true);
-    prefillComposer(message.content);
-  };
+  const editLast = useCallback(
+    (message: Message) => {
+      setEditing(true);
+      prefillComposer(message.content);
+    },
+    [prefillComposer]
+  );
+
+  const openCitation = useCallback((cid: string, mid: string | null) => void openSource(cid, mid), [openSource]);
 
   // --- Export / share ---
   const exportConversation = () => {
@@ -446,7 +526,8 @@ export default function ChatPage() {
   };
 
   const unshare = async (id: string) => {
-    await fetch(`/api/conversations/${id}/share`, { method: 'DELETE' });
+    const res = await request(`/api/conversations/${id}/share`, { method: 'DELETE' }, 'Couldn’t turn off the share link.');
+    if (!res) return;
     setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, shared: false } : c)));
     toast({ text: 'Share link turned off.' });
   };
@@ -489,8 +570,10 @@ export default function ChatPage() {
       if (!res.ok) throw new Error(data.error ?? 'Upload failed');
       setDocuments((prev) => [data.doc, ...prev]);
       toast({
-        text: `📄 ${file.name} is in memory (${data.doc.chunks} section${data.doc.chunks === 1 ? '' : 's'}) — ask me about it.`,
-        tone: 'success',
+        text: data.partial
+          ? `📄 ${file.name} is a long scan, so only the first part was read. Split it into smaller files to add the rest.`
+          : `📄 ${file.name} is in memory (${data.doc.chunks} section${data.doc.chunks === 1 ? '' : 's'}) — ask me about it.`,
+        tone: data.partial ? undefined : 'success',
       });
     } catch (err) {
       toast({ text: (err as Error).message, tone: 'error' });
@@ -501,36 +584,53 @@ export default function ChatPage() {
   };
 
   const deleteDocument = async (id: string) => {
+    const index = documents.findIndex((d) => d.id === id);
+    const removed = documents[index];
     setDocuments((prev) => prev.filter((d) => d.id !== id));
-    await fetch(`/api/documents/${id}`, { method: 'DELETE' });
+    await request(`/api/documents/${id}`, { method: 'DELETE' }, 'Couldn’t delete that document.', () => {
+      if (removed) setDocuments((prev) => reinsert(prev, removed, index));
+    });
   };
 
   // --- Tasks ---
-  const addTask = async (content: string, dueAt: string | undefined, priority: Task['priority']) => {
-    const res = await fetch('/api/tasks', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content, dueAt, priority }),
-    });
-    if (res.ok) {
-      const { task } = await res.json();
-      setTasks((prev) => [task, ...prev]);
-    }
+  const addTask = async (content: string, dueAt: string | undefined, priority: Task['priority'], recurrence: Recurrence | null) => {
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const res = await request(
+      '/api/tasks',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, dueAt, priority, recurrence, timezone }) },
+      'Couldn’t add that task.'
+    );
+    if (!res) return;
+    const { task } = await res.json();
+    setTasks((prev) => [task, ...prev]);
   };
 
   const toggleTask = async (task: Task) => {
     const completed = !task.completedAt;
-    setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, completedAt: completed ? new Date().toISOString() : null } : t)));
-    await fetch(`/api/tasks/${task.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ completed }),
-    });
+    const mark = (completedAt: string | null) => setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, completedAt } : t)));
+    if (!task.recurrence) mark(completed ? new Date().toISOString() : null);
+    const res = await request(
+      `/api/tasks/${task.id}`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ completed, dueAt: task.dueAt }) },
+      'Couldn’t update that task.',
+      task.recurrence ? undefined : () => mark(task.completedAt)
+    );
+    if (!res) return;
+    const { task: saved }: { task: Task } = await res.json();
+    setTasks((prev) => prev.map((t) => (t.id === saved.id ? saved : t)));
+    if (saved.recurrence && completed && !saved.completedAt && saved.dueAt) {
+      const next = new Date(saved.dueAt).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+      toast({ text: `✓ Done. Next: ${next}`, tone: 'success' });
+    }
   };
 
   const deleteTask = async (id: string) => {
+    const index = tasks.findIndex((t) => t.id === id);
+    const removed = tasks[index];
     setTasks((prev) => prev.filter((t) => t.id !== id));
-    await fetch(`/api/tasks/${id}`, { method: 'DELETE' });
+    await request(`/api/tasks/${id}`, { method: 'DELETE' }, 'Couldn’t delete that task.', () => {
+      if (removed) setTasks((prev) => reinsert(prev, removed, index));
+    });
   };
 
   const resendVerification = async () => {
@@ -550,6 +650,25 @@ export default function ChatPage() {
     router.replace('/');
   };
 
+  if (!user && unreachable) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 px-4 text-center">
+        <p className="text-sm text-slate-400" role="alert">
+          Couldn&apos;t reach SABA
+        </p>
+        <button
+          onClick={() => {
+            setUnreachable(false);
+            setBootAttempt((n) => n + 1);
+          }}
+          className="btn-primary"
+        >
+          <RefreshCcw className="h-4 w-4" /> Retry
+        </button>
+      </div>
+    );
+  }
+
   if (!user) {
     return (
       <div className="flex min-h-screen items-center justify-center">
@@ -559,7 +678,7 @@ export default function ChatPage() {
   }
 
   const active = conversations.find((c) => c.id === activeId);
-  const liveReply = messages.find((m) => m.id === STREAMING_ID)?.content ?? '';
+  const liveReply = messages.find((m) => m.id === STREAMING_ID)?.content ?? finalReply;
   const currentMemories = memories.filter((m) => !m.validTo);
   const composerProps = {
     onSend: (text: string, attachments: Attachment[]) => void send(text, attachments, editing),
@@ -572,7 +691,10 @@ export default function ChatPage() {
       prefillComposer('');
     },
     voiceLang,
-    onTalk: () => setTalkOpen(true),
+    onTalk: () => {
+      setFinalReply('');
+      setTalkOpen(true);
+    },
     allowImages: Boolean(config?.vision),
     onUploadDocument: (file: File) => void uploadDocument(file),
   };
@@ -700,7 +822,7 @@ export default function ChatPage() {
               streamingId={streaming ? STREAMING_ID : null}
               highlightId={highlightId}
               voiceLang={voiceLang}
-              onOpenSource={(cid, mid) => void openSource(cid, mid)}
+              onOpenSource={openCitation}
               onRegenerate={regenerate}
               onEdit={editLast}
             />
@@ -740,6 +862,7 @@ export default function ChatPage() {
         memories={memories}
         onAddMemory={addMemory}
         onForget={(id) => forgetMemory(id)}
+        onEditMemory={editMemory}
         onOpenSource={(cid, mid) => void openSource(cid, mid)}
         onOpenGalaxy={() => {
           setMemoryOpen(false);

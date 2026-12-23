@@ -1,8 +1,8 @@
 import { NextRequest } from 'next/server';
 import { getSessionUser } from '@/server/auth';
 import { chatStream } from '@/server/assistant';
-import { hitRateLimit, setUserTimezone } from '@/server/db';
-import { isUuid, readJson } from '@/server/http';
+import { hitRateLimit } from '@/server/db';
+import { isUuid, readJson, rememberTimezone } from '@/server/http';
 import type { Tiers } from '@/server/memory';
 import type { ChatStreamEvent, MessageImage } from '@/lib/types';
 
@@ -47,16 +47,7 @@ export async function POST(request: NextRequest): Promise<Response> {
   }
 
   // Remember the browser's timezone so reminder emails show times the user recognizes.
-  const timezone = body.timezone;
-  if (typeof timezone === 'string' && timezone.length <= 64 && timezone !== user.timezone) {
-    try {
-      new Intl.DateTimeFormat('en-US', { timeZone: timezone }); // throws on an unknown zone
-      await setUserTimezone(user.id, timezone);
-      user.timezone = timezone;
-    } catch {
-      // ignore bogus zones
-    }
-  }
+  await rememberTimezone(user, body.timezone);
 
   // Stop button / closed tab → abort generation; the turn is still saved with what was produced.
   const abort = new AbortController();

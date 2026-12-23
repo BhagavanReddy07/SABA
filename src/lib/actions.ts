@@ -27,7 +27,7 @@ export function actionUrl(action: DeepLinkAction): string {
         action.subject && `subject=${enc(action.subject)}`,
         action.body && `body=${enc(action.body)}`,
       ].filter(Boolean);
-      return `mailto:${action.to ?? ''}${params.length ? `?${params.join('&')}` : ''}`;
+      return `mailto:${enc(action.to ?? '').replace(/%40/g, '@').replace(/%2C/g, ',')}${params.length ? `?${params.join('&')}` : ''}`;
     }
     case 'whatsapp':
       return `https://wa.me/${(action.to ?? '').replace(/\D/g, '')}?text=${enc(action.body)}`;

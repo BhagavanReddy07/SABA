@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Loader2, RotateCw, Trash2, X } from 'lucide-react';
 import { fibonacciSphere, fitCanvas, projector, type Point3 } from '@/components/landing/neural-canvas';
+import { useModal } from '@/components/ui/use-modal';
 
 // Canvas colours ("r g b") and their Tailwind twins: the Memory dialog's category palette.
 const CATEGORY = {
@@ -37,7 +38,7 @@ type Props = {
   /** Jump to the conversation (and message, when known) where a fact was learned. */
   onOpenSource: (conversationId: string, messageId: string | null) => void;
   /** Permanently forget a fact (the parent calls the API and updates its own state). */
-  onForget: (id: string) => Promise<void> | void;
+  onForget: (id: string) => Promise<boolean>;
 };
 
 const dotClass = (n: Fact | Entity) => (n.kind === 'fact' ? CATEGORY[n.category].dot : ENTITY_DOT);
@@ -101,7 +102,7 @@ export function MemoryGalaxy({ open, onClose, onOpenSource, onForget }: Props) {
   const [forgetStep, setForgetStep] = useState<'confirm' | 'busy' | 'failed' | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const tipRef = useRef<HTMLDivElement>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   // The draw loop runs outside React renders; it reads the latest graph and selection from here.
   const view = useRef({ graph, selectedId });
@@ -127,20 +128,7 @@ export function MemoryGalaxy({ open, onClose, onOpenSource, onForget }: Props) {
     };
   }, [open, attempt]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-
-  // Focus moves into the dialog, and back to whatever opened it on close.
-  useEffect(() => {
-    if (!open) return;
-    const opener = document.activeElement as HTMLElement | null;
-    closeRef.current?.focus();
-    return () => opener?.focus();
-  }, [open]);
+  useModal(dialogRef, open, onClose);
 
   useEffect(() => {
     setForgetStep(null);
@@ -334,9 +322,7 @@ export function MemoryGalaxy({ open, onClose, onOpenSource, onForget }: Props) {
 
   const forget = async (id: string) => {
     setForgetStep('busy');
-    try {
-      await onForget(id);
-    } catch {
+    if (!(await onForget(id))) {
       setForgetStep('failed');
       return;
     }
@@ -351,7 +337,7 @@ export function MemoryGalaxy({ open, onClose, onOpenSource, onForget }: Props) {
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="galaxy-title">
+    <div ref={dialogRef} className="fixed inset-0 z-[60] flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="galaxy-title">
       <div className="absolute inset-0 bg-ink/70 backdrop-blur-sm" onClick={onClose} aria-hidden />
       <div className="animate-fade-up glass-deep relative flex h-[85vh] w-[92vw] max-w-[1200px] flex-col overflow-hidden rounded-2xl bg-surface/95">
         <header className="flex items-start gap-3 border-b border-edge px-5 py-4">
@@ -378,7 +364,7 @@ export function MemoryGalaxy({ open, onClose, onOpenSource, onForget }: Props) {
               </li>
             </ul>
           </div>
-          <button ref={closeRef} onClick={onClose} className="btn-icon" aria-label="Close memory galaxy">
+          <button onClick={onClose} className="btn-icon" aria-label="Close memory galaxy">
             <X className="h-4 w-4" />
           </button>
         </header>

@@ -24,8 +24,6 @@ export const GET = handle(async (request: NextRequest) => {
   const user = await requireUser();
   await limit(`wrapped:${user.id}`, 20, 3600);
   const period = request.nextUrl.searchParams.get('period') === 'year' ? 'year' : 'month';
-  const now = new Date();
-  const since = new Date(period === 'year' ? Date.UTC(now.getUTCFullYear(), 0, 1) : Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   let timezone = 'UTC';
   try {
     if (user.timezone) {
@@ -36,7 +34,10 @@ export const GET = handle(async (request: NextRequest) => {
     // keep UTC
   }
 
-  const { titles, ...stats } = await wrappedStats(user.id, since.toISOString(), timezone);
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: timezone });
+  const first = `${today.slice(0, 4)}-${period === 'year' ? '01' : today.slice(5, 7)}-01`;
+  const since = new Date(`${first}T00:00:00Z`);
+  const { titles, ...stats } = await wrappedStats(user.id, `${first} 00:00:00 ${timezone}`, timezone);
   let topics = keywordTopics(titles);
   if (hasChatKey() && titles.length >= 3) {
     try {

@@ -10,6 +10,7 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test \"src/**/*.test.ts\"",
+    "test:db": "tsx --test \"tests/db/*.test.ts\"",
     "test:e2e": "playwright test",
     "eval": "node scripts/eval/run.mjs",
     "vapid": "node scripts/vapid.mjs",
@@ -48,5 +49,10 @@
     "tailwindcss": "^3.4.1",
     "tsx": "^4.23.15",
     "typescript": "^5"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "$postcss"
+    }
   }
 }

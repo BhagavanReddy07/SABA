@@ -2,8 +2,15 @@
 
 const KEEP = new Set(['always', 'sometimes', 'also', 'perhaps', 'previously', 'plus', 'thus']);
 
+const ADVERB = /ly$|^(?:never|often|still|just|now|even|soon|no longer)$/i;
+const NEGATED: Record<string, string> = { "isn't": "aren't", "wasn't": "weren't", "hasn't": "haven't", "doesn't": "don't" };
+
+const IRREGULAR: Record<string, string> = { has: 'have', is: 'are', was: 'were' };
+
 /** "loves" → "love", "watches" → "watch", "studies" → "study". */
 function baseForm(verb: string): string {
+  const irregular = IRREGULAR[verb.toLowerCase()];
+  if (irregular) return irregular;
   if (KEEP.has(verb.toLowerCase())) return verb;
   if (/(ch|sh|x|ss|zz|o)es$/i.test(verb)) return verb.slice(0, -2);
   if (/[^aeiou]ies$/i.test(verb)) return `${verb.slice(0, -3)}y`;
@@ -15,12 +22,13 @@ function baseForm(verb: string): string {
 export function secondPerson(fact: string): string {
   return fact
     .replace(/^User's\b/i, 'Your')
+    .replace(/^User (isn't|wasn't|hasn't|doesn't)\b/i, (_, verb: string) => `You ${NEGATED[verb.toLowerCase()]}`)
     .replace(/^User is\b/i, "You're")
     .replace(/^User has\b/i, 'You have')
     .replace(/^User was\b/i, 'You were')
     .replace(/^User does\b/i, 'You do')
-    .replace(/^User (\p{L}+)(\s+)(\p{L}+)/iu, (all, first: string, gap: string, next: string) =>
-      KEEP.has(first.toLowerCase()) ? `You ${first}${gap}${baseForm(next)}` : `You ${baseForm(first)}${gap}${next}`
+    .replace(/^User (no longer|\p{L}+)(\s+)(\p{L}+)/iu, (all, first: string, gap: string, next: string) =>
+      KEEP.has(first.toLowerCase()) || ADVERB.test(first) ? `You ${first}${gap}${baseForm(next)}` : `You ${baseForm(first)}${gap}${next}`
     )
     .replace(/^User (\p{L}+)/iu, (_, verb: string) => `You ${baseForm(verb)}`)
     .replace(/\bUser's\b/g, 'your');
@@ -42,7 +50,8 @@ export function daysUntil(mmdd: string, today: string): number | null {
 }
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const MONTH = '(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?';
+const MONTH =
+  '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\b\\.?';
 
 /**
  * "…birthday is on May 3" / "…born 3rd of May 1990" → "05-03". Only for birthday/anniversary
@@ -54,7 +63,7 @@ export function monthDayFrom(fact: string): string | null {
   const b = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH}`, 'i').exec(fact);
   const [mon, day] = a ? [a[1], a[2]] : b ? [b[2], b[1]] : [];
   if (!mon) return null;
-  const month = MONTHS.indexOf(mon.toLowerCase()) + 1;
+  const month = MONTHS.indexOf(mon.slice(0, 3).toLowerCase()) + 1;
   const d = Number(day);
   if (month < 1 || d < 1 || d > 31) return null;
   return `${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;

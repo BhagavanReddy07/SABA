@@ -35,3 +35,19 @@ test('rejects anything that is not math', () => {
   assert.throws(() => evaluate('foo(1)'));
   assert.throws(() => evaluate('1/0'));
 });
+
+test('a tight comma separates function arguments, not thousands', () => {
+  assert.equal(evaluate('max(5,100)'), 100);
+  assert.equal(evaluate('min(5,100)'), 5);
+  assert.equal(evaluate('pow(2,10) + pow(1,100)'), 1025);
+  assert.equal(evaluate('max(1,000, 500)'), 1000);
+  assert.equal(evaluate('sqrt(1,000,000)'), 1000);
+  assert.equal(evaluate('round(1,234.567, 1)'), 1234.6);
+});
+
+test('Indian digit grouping, unicode minus and unicode spaces', () => {
+  assert.equal(evaluate('1,50,000 * 2'), 300000);
+  assert.equal(evaluate('12,34,567.5 + 0.5'), 1234568);
+  assert.equal(evaluate('10 \u2212 3'), 7);
+  assert.equal(evaluate('1000\u00a0+\u202f5'), 1005);
+});

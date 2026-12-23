@@ -16,8 +16,10 @@ export function useTheme() {
   const [systemDark, setSystemDark] = useState(true);
 
   useEffect(() => {
-    const stored = localStorage.getItem(KEY);
-    if (stored === 'light' || stored === 'dark' || stored === 'system') setModeState(stored);
+    try {
+      const stored = localStorage.getItem(KEY);
+      if (stored === 'light' || stored === 'dark' || stored === 'system') setModeState(stored);
+    } catch {}
 
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     setSystemDark(mq.matches);
@@ -27,8 +29,10 @@ export function useTheme() {
   }, []);
 
   const setMode = useCallback((next: ThemeMode) => {
-    localStorage.setItem(KEY, next);
     setModeState(next);
+    try {
+      localStorage.setItem(KEY, next);
+    } catch {}
   }, []);
 
   const light = mode === 'system' ? !systemDark : mode === 'light';

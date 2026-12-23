@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   Bell,
   BrainCircuit,
   CalendarPlus,
@@ -40,6 +41,7 @@ import type { DeepLinkAction, MemorySource, MemoryTrace, Message, Task, ToolStep
 import { actionDetail, actionLabel, actionUrl, isWebLink } from '@/lib/actions';
 import { linkCitations, stripCitations } from '@/lib/citations';
 import { downloadIcs, googleCalendarUrl } from '@/lib/calendar';
+import { recurrenceLabel } from '@/lib/recurrence';
 
 type Props = {
   messages: Message[];
@@ -49,45 +51,88 @@ type Props = {
   highlightId: string | null;
   voiceLang: string;
   onOpenSource: (conversationId: string, messageId: string | null) => void;
-  /** Re-run the last turn (shown on the last reply). */
+  /** Re-run the last turn (shown on the last message). */
   onRegenerate?: () => void;
   /** Edit and resend the last user message. */
   onEdit?: (message: Message) => void;
 };
 
 export function Messages({ messages, thinking, streamingId, highlightId, voiceLang, onOpenSource, onRegenerate, onEdit }: Props) {
-  const bottomRef = useRef<HTMLDivElement>(null);
-  const lastContent = messages[messages.length - 1]?.content;
+  const listRef = useRef<HTMLDivElement>(null);
+  const scrollerRef = useRef<HTMLElement | null>(null);
+  const followRef = useRef(true);
+  const [away, setAway] = useState(false);
   const busy = Boolean(streamingId) || thinking;
+  const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+  const last = messages[messages.length - 1];
+  const sentId = lastUser?.id.startsWith('local-') ? lastUser.id : null;
+
+  const scrollToBottom = () => {
+    const el = scrollerRef.current;
+    followRef.current = true;
+    setAway(false);
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
+  useLayoutEffect(() => {
+    let el = listRef.current?.parentElement;
+    while (el && !/auto|scroll/.test(getComputedStyle(el).overflowY)) el = el.parentElement;
+    if (!el) return;
+    const scroller = el;
+    scrollerRef.current = scroller;
+    const onScroll = () => {
+      followRef.current = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 120;
+      setAway(!followRef.current);
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => scroller.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (sentId) scrollToBottom();
+  }, [sentId]);
+
+  useLayoutEffect(() => {
+    const el = scrollerRef.current;
+    if (el && followRef.current && !highlightId) el.scrollTop = el.scrollHeight;
+  }, [messages, thinking, highlightId]);
 
   useEffect(() => {
-    if (!highlightId) bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, thinking, lastContent, highlightId]);
-
-  useEffect(() => {
-    if (highlightId) document.getElementById(`msg-${highlightId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (!highlightId) return;
+    followRef.current = false;
+    document.getElementById(`msg-${highlightId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [highlightId, messages.length]);
 
-  const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-  const lastAssistant = messages[messages.length - 1]?.role === 'assistant' ? messages[messages.length - 1] : null;
-
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-8">
-      {messages.map((m) => (
-        <MessageBubble
-          key={m.id}
-          message={m}
-          isStreaming={m.id === streamingId}
-          highlighted={m.id === highlightId}
-          voiceLang={voiceLang}
-          onOpenSource={onOpenSource}
-          onRegenerate={!busy && m === lastAssistant ? onRegenerate : undefined}
-          onEdit={!busy && m === lastUser && onEdit ? () => onEdit(m) : undefined}
-        />
-      ))}
-      {thinking && <TypingIndicator />}
-      <div ref={bottomRef} />
-    </div>
+    <>
+      <div ref={listRef} className="mx-auto w-full max-w-3xl space-y-6 px-4 py-8">
+        {messages.map((m) => (
+          <MessageBubble
+            key={m.id}
+            message={m}
+            isStreaming={m.id === streamingId}
+            highlighted={m.id === highlightId}
+            voiceLang={voiceLang}
+            onOpenSource={onOpenSource}
+            onRegenerate={!busy && m === last ? onRegenerate : undefined}
+            onEdit={!busy && m === lastUser ? onEdit : undefined}
+          />
+        ))}
+        {thinking && <TypingIndicator />}
+      </div>
+      {away && (
+        <div className="pointer-events-none sticky bottom-4 z-20 flex h-0 items-end justify-center">
+          <button
+            onClick={scrollToBottom}
+            className="pointer-events-auto flex h-9 w-9 items-center justify-center rounded-full border border-edge bg-surface text-slate-300 shadow-2xl transition hover:text-violet-300"
+            title="Jump to latest"
+            aria-label="Jump to latest message"
+          >
+            <ArrowDown className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -99,12 +144,22 @@ const MARKDOWN: Components = {
   ul: ({ node, ...props }) => <ul className="mb-2 list-disc space-y-1 pl-5 last:mb-0" {...props} />,
   ol: ({ node, ...props }) => <ol className="mb-2 list-decimal space-y-1 pl-5 last:mb-0" {...props} />,
   li: ({ node, ...props }) => <li {...props} />,
-  code: ({ node, className, ...props }) =>
-    className?.includes('language-') ? (
-      <code className="mb-2 block overflow-x-auto rounded-lg bg-wash/[0.08] p-3 text-xs last:mb-0" {...props} />
-    ) : (
-      <code className="rounded bg-wash/[0.12] px-1 py-0.5 text-[0.85em]" {...props} />
-    ),
+  code: ({ node, ...props }) => <code className="rounded bg-wash/[0.12] px-1 py-0.5 text-[0.85em]" {...props} />,
+  pre: ({ node, ...props }) => {
+    const code = node?.children[0];
+    const text = code?.type === 'element' ? code.children.map((c) => (c.type === 'text' ? c.value : '')).join('') : '';
+    return (
+      <div className="group/code relative mb-2 last:mb-0">
+        <pre
+          className="overflow-x-auto rounded-lg bg-wash/[0.08] p-3 pr-10 text-xs [&>code]:rounded-none [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[1em]"
+          {...props}
+        />
+        <div className="absolute right-1 top-1 rounded-lg bg-surface opacity-0 transition group-hover/code:opacity-100 group-focus-within/code:opacity-100 [@media(hover:none)]:opacity-100">
+          <CopyButton text={text.replace(/\n$/, '')} label="Copy code" />
+        </div>
+      </div>
+    );
+  },
   table: ({ node, ...props }) => (
     <div className="mb-2 overflow-x-auto last:mb-0">
       <table className="w-full border-collapse text-xs" {...props} />
@@ -117,7 +172,7 @@ const MARKDOWN: Components = {
   h3: ({ node, ...props }) => <h3 className="mb-1 mt-2 text-sm font-semibold first:mt-0" {...props} />,
 };
 
-function MessageBubble({
+const MessageBubble = memo(function MessageBubble({
   message,
   isStreaming,
   highlighted,
@@ -132,7 +187,7 @@ function MessageBubble({
   voiceLang: string;
   onOpenSource: Props['onOpenSource'];
   onRegenerate?: () => void;
-  onEdit?: () => void;
+  onEdit?: (message: Message) => void;
 }) {
   const isUser = message.role === 'user';
   const meta = message.meta;
@@ -155,6 +210,17 @@ function MessageBubble({
       },
     };
   }, [sources, onOpenSource]);
+
+  const regenerateButton = onRegenerate && (
+    <button
+      className="btn-icon !p-1"
+      onClick={onRegenerate}
+      title="Regenerate"
+      aria-label={isUser ? 'Regenerate a reply' : 'Regenerate this reply'}
+    >
+      <RefreshCcw className="h-3.5 w-3.5" />
+    </button>
+  );
 
   const content = useMemo(
     () => (isUser ? message.content : linkCitations(message.content, new Set(sources.map((s) => s.ref)))),
@@ -186,7 +252,7 @@ function MessageBubble({
         {meta?.tools?.length ? <ToolSteps steps={meta.tools} /> : null}
         {(content || isStreaming) && (
           <div
-            className={`inline-block rounded-2xl px-4 py-3 text-left text-sm leading-relaxed ${
+            className={`inline-block max-w-full rounded-2xl px-4 py-3 text-left [overflow-wrap:anywhere] text-sm leading-relaxed ${
               isUser
                 ? 'whitespace-pre-wrap rounded-br-md bg-gradient-to-r from-violet-600 to-fuchsia-600 text-white shadow-lg shadow-violet-900/30'
                 : 'glass-deep rounded-bl-md text-slate-200'
@@ -216,20 +282,19 @@ function MessageBubble({
             className={`mt-1.5 flex items-center gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 ${isUser ? 'justify-end' : ''}`}
           >
             {isUser ? (
-              onEdit && (
-                <button className="btn-icon !p-1" onClick={onEdit} title="Edit and resend" aria-label="Edit and resend this message">
-                  <Pencil className="h-3.5 w-3.5" />
-                </button>
-              )
+              <>
+                {onEdit && (
+                  <button className="btn-icon !p-1" onClick={() => onEdit(message)} title="Edit and resend" aria-label="Edit and resend this message">
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                {regenerateButton}
+              </>
             ) : (
               <>
                 <CopyButton text={stripCitations(message.content)} />
                 <SpeakButton text={message.content} lang={voiceLang} />
-                {onRegenerate && (
-                  <button className="btn-icon !p-1" onClick={onRegenerate} title="Regenerate" aria-label="Regenerate this reply">
-                    <RefreshCcw className="h-3.5 w-3.5" />
-                  </button>
-                )}
+                {regenerateButton}
                 {meta?.trace && <TraceToggle trace={meta.trace} onOpenSource={onOpenSource} />}
               </>
             )}
@@ -238,7 +303,7 @@ function MessageBubble({
       </div>
     </div>
   );
-}
+});
 
 function sourceIcon(s: MemorySource) {
   return s.kind === 'fact' ? Database : s.kind === 'doc' ? FileText : Waypoints;
@@ -369,6 +434,7 @@ function TaskChip({ task }: { task: Task }) {
             · {new Date(task.dueAt).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' })}
           </span>
         )}
+        {task.recurrence && !task.completedAt && <span className="text-slate-500"> · {recurrenceLabel(task.recurrence)}</span>}
       </span>
       {gcal && (
         <span className="flex gap-1">
@@ -384,13 +450,13 @@ function TaskChip({ task }: { task: Task }) {
   );
 }
 
-function CopyButton({ text }: { text: string }) {
+function CopyButton({ text, label = 'Copy message' }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <button
       className="btn-icon !p-1"
       title="Copy"
-      aria-label="Copy message"
+      aria-label={label}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(text);

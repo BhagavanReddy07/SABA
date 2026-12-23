@@ -29,9 +29,11 @@ import { describeSource, formatWhen, runTool, toolLabel, toolSpecs, type ToolCon
 
 const MAX_TOOL_ROUNDS = 4;
 const MAX_CALLS_PER_ROUND = 6;
+const MAX_CONTINUATIONS = 2;
+const TURN_BUDGET_MS = 42_000;
 /** Messages that clearly ask SABA to *do* something stateful — the first round must call a tool. */
 const ACTION_REQUEST =
-  /\b(remind me|set (a |an )?(reminder|alarm|timer)|add (a |an )?(task|to-?do|reminder)|put .{1,40} on my (list|calendar)|forget (that|about|my|the|what)|remember (that|this|my)|mark .{1,40} (as )?(done|complete))\b/i;
+  /\b(remind me|set (a |an )?(reminder|alarm|timer)|add (a |an )?(task|to-?do|reminder)|put .{1,40} on my (list|calendar)|remember (that|this|my)|mark .{1,40} (as )?(done|complete))\b|(^|[.!?,;]\s*|\b(please|can you|could you|now|and|so) )forget (that|about|my|the|what)\b/i;
 /** Arithmetic models get wrong in their head (dropped digits) — it goes to the calculator. No bare - or /: dates, phones, ranges. */
 const MATH_REQUEST =
   /\d\s*(%|percent)\s*of\s*\d|\d\s*[+*×÷^]\s*\d|\d\s+(times|plus|divided by|multiplied by)\s+\d|\b(calculate|compute|square root)\b.*\d/i;
@@ -65,7 +67,9 @@ const afterDefer: Defer = (work) =>
  */
 export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEvent> {
   const started = Date.now();
-  const { user, signal } = input;
+  const { user } = input;
+  const outOfTime = AbortSignal.timeout(TURN_BUDGET_MS);
+  const signal = input.signal ? AbortSignal.any([input.signal, outOfTime]) : outOfTime;
   const defer = input.defer ?? afterDefer;
   const timezone = user.timezone ?? 'UTC';
   const text = input.message.trim();
@@ -107,10 +111,11 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
   let fallbacks = 0;
   let firstToken: number | null = null;
   let failed = false;
+  let unfinished = false;
 
   if (hasChatKey()) {
     const messages: ChatMessage[] = [
-      ...fitWindow(memory.window),
+      ...memory.window,
       { role: 'user', content: text || 'What is in this image?', images: input.images },
     ];
     let tools = toolSpecs({ calendar: user.calendarLinked, incognito: conversation.incognito, memorySearch: ctx.memorySearch });
@@ -118,10 +123,11 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
     // A clear action request must produce a tool call — models otherwise sometimes just *say* "done" (or do the math themselves).
     const mustAct = ACTION_REQUEST.test(text) || MATH_REQUEST.test(text);
     let nudged = false;
+    let continuations = 0;
     try {
-      for (let round = 0; round < MAX_TOOL_ROUNDS && !signal?.aborted; round++) {
+      for (let round = 0; round < MAX_TOOL_ROUNDS && !signal.aborted; round++) {
         // The last round offers no tools, which forces a written answer.
-        const offer = round < MAX_TOOL_ROUNDS - 1 ? tools : [];
+        const offer = round < MAX_TOOL_ROUNDS - 1 && !continuations ? tools : [];
         const toolChoice = round === 0 && mustAct && offer.length ? 'required' : 'auto';
         // Not every provider enforces "required" (gpt-oss on Groq can still just answer), so a forced
         // round's text is held back until we know it really skipped the tool.
@@ -129,6 +135,7 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
         let held = '';
         let roundText = '';
         let calls: ToolCall[] = [];
+        unfinished = false;
         try {
           const roundSystem = nudged ? `${system}\n\nThis request needs a tool call: call the right tool now instead of answering.` : system;
           for await (const event of streamChat({ system: roundSystem, messages, tools: offer, signal, prefer, toolChoice })) {
@@ -141,7 +148,7 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
                 held += event.text;
                 continue;
               }
-              if (!roundText && reply && !reply.endsWith('\n')) {
+              if (!roundText && reply && !continuations && !reply.endsWith('\n')) {
                 reply += '\n\n';
                 yield { type: 'delta', text: '\n\n' };
               }
@@ -149,21 +156,27 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
               reply += event.text;
               firstToken ??= Date.now() - started;
               yield { type: 'delta', text: event.text };
+            } else if (event.type === 'truncated') {
+              unfinished = true;
             } else {
               calls = event.calls;
             }
           }
         } catch (err) {
           // Every model rejected the tool-enabled request (e.g. a malformed call) — answer without tools.
-          if (offer.length && !roundText && !signal?.aborted) {
+          if (offer.length && !roundText && !signal.aborted) {
             console.warn('[assistant] tool request failed, retrying without tools:', (err as Error).message);
             tools = [];
             round--;
             continue;
           }
+          if (continuations) {
+            unfinished = true;
+            break;
+          }
           throw err;
         }
-        if (forced && !calls.length && !signal?.aborted) {
+        if (forced && !calls.length && !signal.aborted) {
           if (!nudged) {
             nudged = true; // ask once more, explicitly
             round--;
@@ -171,9 +184,20 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
           }
           reply = held; // asked twice and still no tool call: the written answer stands
           firstToken ??= Date.now() - started;
+          roundText = held;
           if (held) yield { type: 'delta', text: held };
         }
-        if (!calls.length || signal?.aborted) break;
+        if (unfinished && !calls.length && !signal.aborted && continuations < MAX_CONTINUATIONS) {
+          if (continuations) messages.splice(-2);
+          continuations++;
+          round--;
+          messages.push(
+            { role: 'assistant', content: reply },
+            { role: 'user', content: 'Your reply was cut off. Continue exactly where it stopped, mid-word if needed, without repeating anything or commenting on it.' }
+          );
+          continue;
+        }
+        if (!calls.length || signal.aborted) break;
 
         messages.push({ role: 'assistant', content: roundText, toolCalls: calls });
         for (const [i, call] of calls.entries()) {
@@ -191,7 +215,7 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
           messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: result.content });
         }
       }
-      if (!reply.trim() && !signal?.aborted) {
+      if (!reply.trim() && !signal.aborted) {
         reply = steps.some((s) => s.status === 'done') ? 'Done ✓' : "I couldn't come up with a reply — please try again.";
         yield { type: 'delta', text: reply };
       }
@@ -208,8 +232,14 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
     yield { type: 'delta', text: reply };
   }
 
-  const stopped = Boolean(signal?.aborted);
+  const stopped = Boolean(input.signal?.aborted);
+  const cutShort = !stopped && signal.aborted;
   if (stopped && !reply.trim()) reply = '_(stopped)_';
+  if (cutShort && !reply.trim()) {
+    failed = true;
+    reply = 'That took too long, so I had to stop — please try again.';
+    yield { type: 'delta', text: reply };
+  }
 
   const meta: MessageMeta = {
     trace: memory.trace,
@@ -217,6 +247,8 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
     ...(ctx.tasks.length && { tasks: ctx.tasks }),
     ...(steps.length && { tools: steps }),
     ...(stopped && { notice: 'Stopped' }),
+    ...(cutShort && !failed && { notice: 'Cut short — this reply ran out of time' }),
+    ...(unfinished && !stopped && !cutShort && { notice: 'Cut short — say “continue” for the rest' }),
     ...(model && { model }),
   };
   const userMessage = await saveMessage(
@@ -234,7 +266,7 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
   const { update } = await remember({
     userId: user.id,
     conversationId: conversation.id,
-    incognito: conversation.incognito,
+    private: conversation.incognito || ctx.forgotten.length > 0,
     userMessage,
     assistantContent: reply,
     defer,
@@ -278,22 +310,6 @@ export async function* chatStream(input: ChatInput): AsyncGenerator<ChatStreamEv
   if (merged.learned.length || merged.updated.length || merged.retired.length || merged.forgotten.length) {
     yield { type: 'memory', update: merged };
   }
-}
-
-/**
- * The newest turns that fit ~9k characters (long messages clipped) — free-tier models allow only
- * a few thousand tokens per minute, and older context is still reachable through recall.
- */
-function fitWindow(window: { role: 'user' | 'assistant'; content: string }[], maxChars = 9000): ChatMessage[] {
-  const out: ChatMessage[] = [];
-  let total = 0;
-  for (const m of [...window].reverse()) {
-    const content = m.content.length > 2000 ? `${m.content.slice(0, 2000)}…` : m.content;
-    if (total + content.length > maxChars && out.length) break;
-    total += content.length;
-    out.unshift({ role: m.role, content });
-  }
-  return out;
 }
 
 async function autoTitle(

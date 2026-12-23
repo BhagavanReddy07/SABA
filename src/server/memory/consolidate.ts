@@ -17,6 +17,7 @@ import {
 } from '../db';
 import { generateJson, generateText, hasChatKey } from '../llm';
 import { indexMemories, memoryInput } from './index';
+import { fetchVectors } from './vectors';
 
 const PROMPT = `You tidy an assistant's long-term memory of a user. Facts are numbered oldest first, with the date each was learned. Return JSON:
 {"merges":[{"ids":["F1","F4"],"fact":"one merged sentence starting with \\"User\\"","category":"fact|preference|goal","importance":1-10}],"retire":[{"id":"F2"}]}
@@ -36,12 +37,15 @@ const asCategory = (c: unknown, fallback: MemoryCategory): MemoryCategory =>
 
 export async function consolidateUser(userId: string): Promise<Consolidation> {
   const result: Consolidation = { at: new Date().toISOString(), merged: 0, retired: 0, summarized: 0 };
+  const current = await listCurrentFacts(userId);
+  const indexed = await fetchVectors(current.map((f) => `memory-${f.id}`));
+  await indexMemories(userId, current.filter((f) => !indexed.has(`memory-${f.id}`)).slice(0, 100));
   if (!hasChatKey()) {
     await setConsolidation(userId, result);
     return result;
   }
 
-  const facts = (await listCurrentFacts(userId)).reverse().slice(-150); // oldest first
+  const facts = current.reverse().slice(-150); // oldest first
   if (facts.length >= 2) {
     const alias = new Map(facts.map((f, i) => [`F${i + 1}`, f]));
     const plan = await generateJson<Plan>(
@@ -109,7 +113,7 @@ export async function consolidateUser(userId: string): Promise<Consolidation> {
         `Summary of “${conversation.title}” (${month}): ${summary.replace(/\s+/g, ' ')}`,
         'summary',
         'extracted',
-        { importance: 4, sourceMessageId: messages[messages.length - 1]?.id ?? null }
+        { importance: 4, sourceMessageId: messages[0]?.id ?? null }
       );
       for (const old of previous) if (old.id !== saved.memory.id) await supersedeMemory(old.id, saved.memory.id, userId);
       await indexMemories(userId, [saved.memory]);

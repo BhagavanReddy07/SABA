@@ -16,14 +16,15 @@ export const POST = handle(async (request: NextRequest, { params }: Params) => {
   const existing = isUuid(id) ? await getConversation(id, user.id) : null;
   if (!existing) return notFound();
   if (existing.incognito) return NextResponse.json({ error: 'Incognito chats can’t be shared' }, { status: 400 });
-  const conversation = await setConversationShared(id, user.id, true);
-  const url = `${request.nextUrl.origin}/share/${signToken({ p: 'sh', cid: id })}`;
-  return NextResponse.json({ conversation, url });
+  const shared = await setConversationShared(id, user.id, true);
+  if (!shared) return notFound();
+  const url = `${request.nextUrl.origin}/share/${signToken({ p: 'sh', cid: id, v: shared.sharedAt })}`;
+  return NextResponse.json({ conversation: shared.conversation, url });
 });
 
 export const DELETE = handle(async (_request: NextRequest, { params }: Params) => {
   const user = await requireUser();
   const { id } = await params;
-  const conversation = isUuid(id) ? await setConversationShared(id, user.id, false) : null;
-  return conversation ? NextResponse.json({ conversation }) : notFound();
+  const stopped = isUuid(id) ? await setConversationShared(id, user.id, false) : null;
+  return stopped ? NextResponse.json({ conversation: stopped.conversation }) : notFound();
 });

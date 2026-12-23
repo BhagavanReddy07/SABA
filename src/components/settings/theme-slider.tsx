@@ -64,11 +64,13 @@ export function ThemeModeSlider({ mode, onChange }: { mode: ThemeMode; onChange:
   };
 
   const left = dragX !== null ? Math.min(dragX, POS[2]) : POS[index];
-  const previewMode = MODES[closestIndex(dragX ?? POS[index])].key;
+  const previewMode = MODES[dragX === null ? index : closestIndex(dragX)].key;
 
   return (
     <div
       ref={trackRef}
+      role="group"
+      aria-label="Theme"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={endDrag}
@@ -92,6 +94,7 @@ export function ThemeModeSlider({ mode, onChange }: { mode: ThemeMode; onChange:
         <button
           key={m.key}
           type="button"
+          aria-pressed={index === i}
           onClick={() => onChange(m.key)}
           className={`relative z-10 flex-1 text-sm font-semibold tracking-wide transition-colors duration-200 ${
             index === i ? 'text-slate-100' : 'text-slate-500 hover:text-slate-300'

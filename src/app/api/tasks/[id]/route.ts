@@ -9,9 +9,9 @@ const notFound = () => NextResponse.json({ error: 'Task not found' }, { status: 
 export const PATCH = handle(async (request: NextRequest, { params }: Params) => {
   const user = await requireUser();
   const { id } = await params;
-  const { completed } = await readJson(request);
+  const { completed, dueAt } = await readJson(request);
   if (typeof completed !== 'boolean') return badRequest('completed (boolean) is required');
-  const task = isUuid(id) ? await setTaskCompleted(id, user.id, completed) : null;
+  const task = isUuid(id) ? await setTaskCompleted(id, user.id, completed, typeof dueAt === 'string' ? dueAt : undefined) : null;
   return task ? NextResponse.json({ task }) : notFound();
 });
 

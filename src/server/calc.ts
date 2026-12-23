@@ -13,10 +13,15 @@ const CONSTS: Record<string, number> = { pi: Math.PI, e: Math.E };
 export function evaluate(input: string): number {
   const src = input
     .toLowerCase()
+    .replace(/\s/g, ' ')
+    .replace(/−/g, '-')
+    .replace(/\b(min|max|pow) *\(([^()]*)\)/g, (all, fn: string, args: string) =>
+      args.includes(', ') ? all : `${fn}(${args.replaceAll(',', ', ')})`
+    )
     .replace(/×/g, '*')
     .replace(/(\d)\s*x\s*(?=[\d(])/g, '$1*') // 3x4, but never the x in max()
     .replace(/÷/g, '/')
-    .replace(/(\d),(?=\d{3}(?!\d))/g, '$1'); // 1,000,000 → 1000000
+    .replace(/(\d),(?=(?:\d{2},)*\d{3}(?!\d))/g, '$1'); // 1,000,000 → 1000000
   let i = 0;
   const peek = () => src[i];
   const skip = () => {

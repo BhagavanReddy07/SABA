@@ -19,12 +19,19 @@ async function getClient(): Promise<RedisClientType | null> {
   // No REDIS_URL (e.g. free hosting without Redis) → skip Tier 1 entirely;
   // the Postgres fallback in getWindow covers it with zero connect latency.
   if (!process.env.REDIS_URL) return null;
-  if (globalForRedis.redisClient?.isReady) return globalForRedis.redisClient;
+  const existing = globalForRedis.redisClient;
+  if (existing?.isReady) return existing;
+  if (existing?.isOpen) return null;
+  if (existing) {
+    globalForRedis.redisClient = undefined;
+    globalForRedis.redisConnecting = undefined;
+  }
   if (!globalForRedis.redisConnecting) {
     globalForRedis.redisConnecting = (async () => {
       try {
         const client = createClient({
           url: process.env.REDIS_URL,
+          disableOfflineQueue: true,
           socket: { connectTimeout: 2000, reconnectStrategy: (n) => (n > 3 ? false : 500) },
         }) as RedisClientType;
         client.on('error', () => {}); // logged once below; don't spam per-command
@@ -41,6 +48,8 @@ async function getClient(): Promise<RedisClientType | null> {
   return globalForRedis.redisConnecting;
 }
 
+const missedTurns = new Set<string>();
+
 const key = (conversationId: string) => `saba:wm:${conversationId}`;
 
 export async function appendToWindow(
@@ -48,7 +57,10 @@ export async function appendToWindow(
   entry: WorkingMemoryEntry
 ): Promise<void> {
   const client = await getClient();
-  if (!client) return;
+  if (!client) {
+    if (process.env.REDIS_URL) missedTurns.add(conversationId);
+    return;
+  }
   try {
     const k = key(conversationId);
     await client
@@ -58,6 +70,7 @@ export async function appendToWindow(
       .expire(k, TTL_SECONDS)
       .exec();
   } catch (err) {
+    missedTurns.add(conversationId);
     console.warn('[memory:working] append failed:', (err as Error).message);
   }
 }
@@ -65,7 +78,7 @@ export async function appendToWindow(
 /** Recent turns, oldest first. Reads Redis; rebuilds from Postgres on a cold cache. */
 export async function getWindow(conversationId: string): Promise<WorkingMemoryEntry[]> {
   const client = await getClient();
-  if (client) {
+  if (client && !missedTurns.has(conversationId)) {
     try {
       const raw = await client.lRange(key(conversationId), 0, -1);
       if (raw.length > 0) return raw.map((r) => JSON.parse(r));
@@ -86,6 +99,7 @@ export async function getWindow(conversationId: string): Promise<WorkingMemoryEn
         .rPush(k, entries.map((e) => JSON.stringify(e)))
         .expire(k, TTL_SECONDS)
         .exec();
+      missedTurns.delete(conversationId);
     } catch {
       // cache rebuild is best-effort
     }

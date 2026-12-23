@@ -30,6 +30,17 @@ test('a new user can sign up, chat, add tasks and memories, search, and delete t
   await page.getByRole('button', { name: 'Add task' }).click();
   await expect(page.getByText('Buy flowers for Hampi trip')).toBeVisible();
 
+  const tomorrow = new Date(Date.now() + 86_400_000).toLocaleDateString('en-CA');
+  await page.getByLabel('New task').fill('Take vitamins');
+  await page.getByLabel('Remind me at (optional)').fill(`${tomorrow}T09:00`);
+  await page.getByLabel('Repeat').selectOption({ label: 'Every day' });
+  await page.getByRole('button', { name: 'Add task' }).click();
+  const tasks = page.getByRole('complementary', { name: 'Tasks and goals' });
+  await expect(tasks.getByText('Every day')).toBeVisible();
+  await tasks.getByRole('button', { name: 'Mark "Take vitamins" complete' }).click();
+  await expect(page.getByText(/Done\. Next:/)).toBeVisible();
+  await expect(tasks.getByRole('button', { name: 'Mark "Take vitamins" complete' })).toBeVisible();
+
   // Search every message, then jump into the conversation from the hit.
   await page.keyboard.press('Control+k');
   await page.getByLabel('Search conversations and messages').fill('filter coffee');
@@ -46,6 +57,11 @@ test('a new user can sign up, chat, add tasks and memories, search, and delete t
   await page.getByLabel('New memory').fill('User prefers window seats on trains.');
   await page.getByRole('button', { name: 'Add memory' }).click();
   await expect(page.getByText('User prefers window seats on trains.')).toBeVisible();
+  await page.getByRole('button', { name: 'Correct: User prefers window seats on trains.' }).click();
+  await page.getByLabel('Correct this memory').fill('User prefers aisle seats on trains.');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByText('User prefers aisle seats on trains.')).toBeVisible();
+  await expect(page.getByText('User prefers window seats on trains.')).toBeHidden();
   await page.getByRole('button', { name: 'Close memory' }).click();
 
   // Delete the account (Settings → Privacy & data) and land back on the home page.

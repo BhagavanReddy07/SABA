@@ -13,7 +13,7 @@ type SpeechRecognitionLike = {
   stop: () => void;
   onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>; resultIndex: number }) => void) | null;
   onend: (() => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
 };
 
 export function getSpeechRecognition(): (new () => SpeechRecognitionLike) | null {
@@ -30,6 +30,7 @@ export type Attachment = MessageImage & { preview: string };
 const MAX_IMAGES = 3;
 const MAX_SIDE = 1280;
 const DOC_ACCEPT = '.pdf,.txt,.md,.markdown,.csv,.json,application/pdf,text/plain,text/markdown';
+let appliedPrefill = 0;
 
 /** Downscales a photo to ≤1280px JPEG so uploads stay small and fast. */
 async function toAttachment(file: File): Promise<Attachment> {
@@ -92,18 +93,23 @@ export function Composer({
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [listening, setListening] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(false);
+  const [talkSupported, setTalkSupported] = useState(false);
+  const [note, setNote] = useState('');
   const [dragging, setDragging] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
   useEffect(() => {
-    setSpeechSupported(Boolean(getSpeechRecognition()));
+    const speech = Boolean(getSpeechRecognition());
+    setSpeechSupported(speech);
+    setTalkSupported(speech && 'speechSynthesis' in window);
     return () => recognitionRef.current?.stop();
   }, []);
 
   useEffect(() => {
-    if (!prefill) return;
+    if (!prefill || prefill.nonce === appliedPrefill) return;
+    appliedPrefill = prefill.nonce;
     setText(prefill.text);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -116,6 +122,14 @@ export function Composer({
   }, [prefill]);
 
   const addFiles = async (files: File[]) => {
+    const images = files.filter((f) => f.type.startsWith('image/')).length;
+    setNote(
+      images && !allowImages
+        ? 'This server can’t read images. You can attach a PDF or text file instead.'
+        : attachments.length + images > MAX_IMAGES
+          ? `Only ${MAX_IMAGES} images fit in one message.`
+          : ''
+    );
     for (const file of files) {
       if (file.type.startsWith('image/')) {
         if (!allowImages) continue;
@@ -123,12 +137,19 @@ export function Composer({
           const attachment = await toAttachment(file);
           setAttachments((prev) => (prev.length < MAX_IMAGES ? [...prev, attachment] : prev));
         } catch {
-          // unreadable image — skip it
+          setNote(`Couldn’t read ${file.name} as an image.`);
         }
       } else {
         onUploadDocument(file);
       }
     }
+  };
+
+  const stopMic = () => {
+    const rec = recognitionRef.current;
+    if (rec) rec.onresult = null;
+    rec?.stop();
+    setListening(false);
   };
 
   const toggleMic = () => {
@@ -139,6 +160,7 @@ export function Composer({
     }
     const Ctor = getSpeechRecognition();
     if (!Ctor) return;
+    setNote('');
     const rec = new Ctor();
     rec.lang = voiceLang;
     rec.continuous = true;
@@ -150,8 +172,18 @@ export function Composer({
       }
       if (transcript) setText((prev) => (prev ? `${prev} ${transcript}` : transcript));
     };
-    rec.onend = () => setListening(false);
-    rec.onerror = () => setListening(false);
+    rec.onend = () => {
+      if (recognitionRef.current === rec) setListening(false);
+    };
+    rec.onerror = ({ error }) => {
+      setListening(false);
+      if (error === 'no-speech' || error === 'aborted') return;
+      setNote(
+        /not-allowed|audio-capture/.test(error)
+          ? 'Can’t use the microphone. Check that one is connected and allowed for this site.'
+          : 'Voice input stopped working. Please type instead or try again.'
+      );
+    };
     recognitionRef.current = rec;
     rec.start();
     setListening(true);
@@ -160,8 +192,8 @@ export function Composer({
   const submit = () => {
     const trimmed = text.trim();
     if ((!trimmed && !attachments.length) || streaming) return;
-    recognitionRef.current?.stop();
-    setListening(false);
+    stopMic();
+    setNote('');
     setText('');
     setAttachments([]);
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
@@ -180,6 +212,7 @@ export function Composer({
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         setDragging(false);
         void addFiles(Array.from(e.dataTransfer.files));
@@ -213,6 +246,9 @@ export function Composer({
           ))}
         </div>
       )}
+      <p role="status" className={note ? 'px-3 py-1 text-[11px] text-amber-400' : 'sr-only'}>
+        {note}
+      </p>
       {/* Hero on phones: full-width box with the buttons on a row beneath it. */}
       <div className={`flex items-end gap-1.5 ${hero ? 'flex-wrap justify-end' : ''}`}>
         <textarea
@@ -228,7 +264,7 @@ export function Composer({
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
             if (files.length) {
-              e.preventDefault();
+              if (allowImages || !e.clipboardData.getData('text/plain')) e.preventDefault();
               void addFiles(files);
             }
           }}
@@ -274,8 +310,12 @@ export function Composer({
             {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
           </button>
         )}
-        {speechSupported && onTalk && (
-          <button onClick={onTalk} className="btn-icon !p-2.5" aria-label="Start Talk mode" title="Talk mode — a hands-free conversation">
+        {talkSupported && onTalk && (
+          <button
+            onClick={() => {
+              stopMic();
+              onTalk();
+            }} className="btn-icon !p-2.5" aria-label="Start Talk mode" title="Talk mode — a hands-free conversation">
             <AudioLines className="h-4 w-4" />
           </button>
         )}
