@@ -36,3 +36,34 @@ test('streakDays counts consecutive local days ending today or yesterday', () =>
   assert.equal(streakDays(days.slice(1), 'UTC', now), 2); // nothing today yet — streak still alive
   assert.equal(streakDays(['2026-10-10T08:00:00Z'], 'UTC', now), 0);
 });
+
+test('secondPerson handles contractions and adverbs', () => {
+  assert.equal(secondPerson("User doesn't eat meat."), "You don't eat meat.");
+  assert.equal(secondPerson("User isn't married."), "You aren't married.");
+  assert.equal(secondPerson("User hasn't visited Goa."), "You haven't visited Goa.");
+  assert.equal(secondPerson("User wasn't born in Pune."), "You weren't born in Pune.");
+  assert.equal(secondPerson('User usually wakes at 6.'), 'You usually wake at 6.');
+  assert.equal(secondPerson('User never drinks coffee.'), 'You never drink coffee.');
+  assert.equal(secondPerson('User no longer works at TCS.'), 'You no longer work at TCS.');
+  assert.equal(secondPerson('User replies late.'), 'You reply late.');
+});
+
+test('monthDayFrom ignores words that merely start like a month', () => {
+  assert.equal(monthDayFrom("User's anniversary plan is 2 separate dinners."), null);
+  assert.equal(monthDayFrom("User's birthday gift list marks 3 items."), null);
+  assert.equal(monthDayFrom("User's birthday is Sept 9."), '09-09');
+  assert.equal(monthDayFrom("User's birthday is on 7th August."), '08-07');
+});
+
+test('streakDays counts calendar days across daylight saving changes', () => {
+  const zone = 'America/New_York';
+  assert.equal(streakDays(['2026-11-01T17:00:00Z'], zone, new Date('2026-11-02T04:30:00Z')), 1);
+  const spring = ['2026-03-08T17:00:00Z', '2026-03-07T17:00:00Z'];
+  assert.equal(streakDays(spring, zone, new Date('2026-03-09T04:30:00Z')), 2);
+});
+
+test('secondPerson keeps has, is and was whole after an adverb', () => {
+  assert.equal(secondPerson('User also has a dog.'), 'You also have a dog.');
+  assert.equal(secondPerson('User currently is in Pune.'), 'You currently are in Pune.');
+  assert.equal(secondPerson('User also was in Goa.'), 'You also were in Goa.');
+});

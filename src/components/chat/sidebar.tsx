@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   EyeOff,
@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Conversation, SearchHit, User } from '@/lib/types';
+import { useModal } from '@/components/ui/use-modal';
 
 type Props = {
   user: User;
@@ -78,6 +79,9 @@ export function Sidebar({
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchFailed, setSearchFailed] = useState(false);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  useModal(drawerRef, mobileOpen, onMobileClose);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -87,6 +91,8 @@ export function Sidebar({
     const q = query.trim();
     if (q.length < 3) {
       setHits([]);
+      setSearching(false);
+      setSearchFailed(false);
       return;
     }
     setSearching(true);
@@ -94,9 +100,14 @@ export function Sidebar({
     const timer = setTimeout(async () => {
       try {
         const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: controller.signal });
-        if (res.ok) setHits((await res.json()).messages ?? []);
+        if (!res.ok) throw new Error();
+        setHits((await res.json()).messages ?? []);
+        setSearchFailed(false);
       } catch {
-        // aborted or offline — keep title results only
+        if (!controller.signal.aborted) {
+          setHits([]);
+          setSearchFailed(true);
+        }
       } finally {
         if (!controller.signal.aborted) setSearching(false);
       }
@@ -149,7 +160,11 @@ export function Sidebar({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === 'Escape' && setQuery('')}
+            onKeyDown={(e) => {
+              if (e.key !== 'Escape' || !query) return;
+              e.preventDefault();
+              setQuery('');
+            }}
             placeholder="Search every chat…"
             aria-label="Search conversations and messages"
             className="input-dark !py-2 !pl-9 text-xs"
@@ -162,7 +177,12 @@ export function Sidebar({
         {conversations.length === 0 && (
           <p className="px-2 pt-4 text-center text-xs text-slate-600">No conversations yet — say hi!</p>
         )}
-        {conversations.length > 0 && groups.length === 0 && hits.length === 0 && !searching && (
+        {searchFailed && !searching && (
+          <p role="status" className="px-2 pt-3 text-center text-xs text-amber-400">
+            Couldn’t search messages just now. Showing title matches only.
+          </p>
+        )}
+        {conversations.length > 0 && groups.length === 0 && hits.length === 0 && !searching && !searchFailed && (
           <p className="px-2 pt-4 text-center text-xs text-slate-600">Nothing matches “{query}”</p>
         )}
 
@@ -203,8 +223,11 @@ export function Sidebar({
                         aria-label="Conversation title"
                         onChange={(e) => setEditTitle(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter') commitRename();
-                          if (e.key === 'Escape') setEditingId(null);
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) commitRename();
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingId(null);
+                          }
                         }}
                         className="input-dark !rounded-lg !px-2 !py-1 text-xs"
                       />
@@ -299,7 +322,7 @@ export function Sidebar({
         {content}
       </aside>
       {mobileOpen && (
-        <div className="fixed inset-0 z-40 md:hidden">
+        <div ref={drawerRef} className="fixed inset-0 z-40 md:hidden" role="dialog" aria-modal="true" aria-label="Menu">
           <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onMobileClose} aria-hidden />
           <aside className="animate-fade-up absolute inset-y-0 left-0 flex w-80 max-w-[85vw] flex-col border-r border-edge bg-surface shadow-2xl">
             {content}

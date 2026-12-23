@@ -1,7 +1,7 @@
 // Memory citations in replies: [M1] facts, [P2] past moments, [D3] documents — also grouped
 // forms some models prefer ([M1, M2], [M1; P3]) and the CJK lenticular brackets some use (【M1】).
 
-const CITATION = /\s?[[【]((?:[MPD]\d+)(?:\s*[,;]\s*[MPD]\d+)*)[\]】]/g;
+const CITATION = /[^\S\n]?[[【]((?:[MPD]\d+)(?:\s*[,;]\s*[MPD]\d+)*)[\]】]/g;
 
 /** Refs cited in `text`, in order of first appearance. */
 export function citedRefs(text: string): string[] {

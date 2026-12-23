@@ -4,7 +4,7 @@
 import { extractText } from 'unpdf';
 import type { Doc } from '@/lib/types';
 import { createDocument, deleteDocument } from './db';
-import { embedMany } from './llm';
+import { embedMany, hasVision, readScannedPdf } from './llm';
 import { removeVectors, upsertVectors, vectorStore } from './memory/vectors';
 
 export const MAX_DOC_BYTES = 4 * 1024 * 1024; // Vercel's request body limit is ~4.5 MB
@@ -21,7 +21,7 @@ export function isSupportedDocument(name: string, mime: string): boolean {
 export function chunkPages(pages: string[]): { page: number | null; content: string }[] {
   const chunks: { page: number | null; content: string }[] = [];
   pages.forEach((raw, p) => {
-    const text = raw.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    const text = raw.replaceAll('\0', '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
     let start = 0;
     while (start < text.length && chunks.length < MAX_CHUNKS) {
       let end = Math.min(start + CHUNK_CHARS, text.length);
@@ -31,7 +31,7 @@ export function chunkPages(pages: string[]): { page: number | null; content: str
         if (cut > 0) end = start + CHUNK_CHARS / 2 + cut + 1;
       }
       const content = text.slice(start, end).trim();
-      if (content.length > 20) chunks.push({ page: pages.length > 1 ? p + 1 : null, content });
+      if (content.length > 20 || (content && content === text && pages.length === 1)) chunks.push({ page: pages.length > 1 ? p + 1 : null, content });
       if (end >= text.length) break;
       start = Math.max(end - OVERLAP_CHARS, start + 1);
     }
@@ -39,21 +39,35 @@ export function chunkPages(pages: string[]): { page: number | null; content: str
   return chunks;
 }
 
+export function decodeText(bytes: Uint8Array): string {
+  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
+  return new TextDecoder(encoding).decode(bytes);
+}
+
 export async function ingestDocument(
   userId: string,
   file: { name: string; mime: string; bytes: Uint8Array }
-): Promise<{ doc: Doc; indexed: boolean }> {
+): Promise<{ doc: Doc; indexed: boolean; partial: boolean }> {
   const isPdf = file.mime === 'application/pdf' || /\.pdf$/i.test(file.name);
   let pages: string[];
   if (isPdf) {
     const { text } = await extractText(new Uint8Array(file.bytes), { mergePages: false });
     pages = text;
   } else {
-    pages = [new TextDecoder('utf-8', { fatal: false }).decode(file.bytes)];
+    pages = [decodeText(file.bytes)];
   }
-  const chunks = chunkPages(pages);
+  let chunks = chunkPages(pages);
+  let partial = false;
+  if (!chunks.length && isPdf && hasVision()) {
+    const scan = await readScannedPdf(file.bytes).catch((err) => {
+      console.warn('[documents] reading a scan failed:', (err as Error).message);
+      throw new Error('This PDF is a scan and it could not be read just now — please try again in a minute.');
+    });
+    chunks = chunkPages(scan.pages);
+    partial = scan.partial;
+  }
   if (!chunks.length) {
-    throw new Error(isPdf ? 'No text found — scanned PDFs (images of text) are not supported.' : 'The file is empty.');
+    throw new Error(isPdf ? 'No text found in this PDF. Reading scanned pages needs GEMINI_API_KEY.' : 'The file is empty.');
   }
 
   const doc = await createDocument(
@@ -74,7 +88,7 @@ export async function ingestDocument(
       console.warn('[documents] embedding failed (full-text search still works):', (err as Error).message);
     }
   }
-  return { doc, indexed };
+  return { doc, indexed, partial };
 }
 
 export async function removeDocument(userId: string, id: string): Promise<boolean> {

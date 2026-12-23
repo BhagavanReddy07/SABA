@@ -2,7 +2,7 @@
 // extra scope (incremental authorization); the refresh token is stored sealed (tokens.ts).
 // ponytail: access tokens cached per process; a cold start just refreshes once more.
 
-import { deleteGoogleToken, getGoogleToken } from './db';
+import { deleteGoogleToken, getGoogleToken, getUserById } from './db';
 import { unseal } from './tokens';
 
 export const CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
@@ -32,7 +32,7 @@ async function accessToken(userId: string): Promise<string | null> {
     }),
     signal: AbortSignal.timeout(10_000),
   });
-  if (res.status === 400 || res.status === 401) {
+  if (res.status === 400 && (await res.json().catch(() => null))?.error === 'invalid_grant') {
     await deleteGoogleToken(userId); // revoked or expired — the user has to reconnect
     return null;
   }
@@ -72,23 +72,42 @@ export async function listEvents(userId: string, days: number, timezone: string)
     .join('\n');
 }
 
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const HAS_OFFSET = /(?:z|[+-]\d{2}(?::?\d{2})?)$/i;
+
+function eventTimes(start: string, end: string | undefined, timeZone: string) {
+  if (DATE_ONLY.test(start)) {
+    const last = end && DATE_ONLY.test(end) && end > start ? end : start;
+    const next = new Date(Date.parse(last) + 86_400_000).toISOString().slice(0, 10);
+    return { start: { date: start }, end: { date: next } };
+  }
+  const instant = (value: string) => Date.parse(HAS_OFFSET.test(value) ? value : `${value}Z`);
+  const local = (ms: number) => ({ dateTime: new Date(ms).toISOString().slice(0, 19), timeZone });
+  const point = (value: string) => (HAS_OFFSET.test(value) ? { dateTime: new Date(value).toISOString() } : local(instant(value)));
+  const fallback = () => {
+    const later = instant(start) + 30 * 60_000;
+    return HAS_OFFSET.test(start) ? { dateTime: new Date(later).toISOString() } : local(later);
+  };
+  const usable = end && !DATE_ONLY.test(end) && (HAS_OFFSET.test(start) !== HAS_OFFSET.test(end) || instant(end) > instant(start));
+  return { start: point(start), end: usable ? point(end) : fallback() };
+}
+
 export async function createEvent(
   userId: string,
   event: { title: string; start: string; end?: string; description?: string }
 ): Promise<string> {
   const token = await accessToken(userId);
   if (!token) return 'Google Calendar is not connected (or access was revoked). Ask the user to connect it in Settings.';
-  const start = Date.parse(event.start);
-  if (Number.isNaN(start)) return 'start must be an ISO 8601 date-time with the user\'s UTC offset.';
-  const end = event.end && !Number.isNaN(Date.parse(event.end)) ? Date.parse(event.end) : start + 30 * 60_000;
+  if (Number.isNaN(Date.parse(event.start))) return 'start must be an ISO 8601 date-time with the user\'s UTC offset.';
+  const end = event.end && !Number.isNaN(Date.parse(event.end)) ? event.end : undefined;
+  const times = eventTimes(event.start, end, (await getUserById(userId))?.timezone ?? 'UTC');
   const res = await fetch(API, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       summary: event.title.slice(0, 200),
       description: event.description?.slice(0, 2000),
-      start: { dateTime: new Date(start).toISOString() },
-      end: { dateTime: new Date(Math.max(end, start + 60_000)).toISOString() },
+      ...times,
     }),
     signal: AbortSignal.timeout(10_000),
   });

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { UnauthorizedError } from './auth';
-import { hitRateLimit } from './db';
+import { hitRateLimit, setUserTimezone, type DbUser } from './db';
 
 export class RateLimitedError extends Error {
   constructor(public retryAfter: number) {
@@ -59,6 +59,17 @@ export async function readJson(request: Request): Promise<Record<string, unknown
   } catch {
     return {};
   }
+}
+
+export async function rememberTimezone(user: DbUser, timezone: unknown): Promise<void> {
+  if (typeof timezone !== 'string' || timezone.length > 64 || timezone === user.timezone) return;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+  } catch {
+    return;
+  }
+  await setUserTimezone(user.id, timezone);
+  user.timezone = timezone;
 }
 
 export const isUuid = (v: unknown): v is string =>

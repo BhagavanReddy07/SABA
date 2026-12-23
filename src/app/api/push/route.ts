@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireUser } from '@/server/auth';
 import { deletePushSubscription, savePushSubscription } from '@/server/db';
-import { hasPush } from '@/server/push';
+import { hasPush, isPushEndpoint } from '@/server/push';
 import { badRequest, handle, limit, readJson } from '@/server/http';
 
 const B64URL = /^[A-Za-z0-9_-]+=*$/;
@@ -14,8 +14,8 @@ export const POST = handle(async (request: NextRequest) => {
   const { endpoint, keys } = await readJson(request);
   const p256dh = (keys as { p256dh?: unknown })?.p256dh;
   const auth = (keys as { auth?: unknown })?.auth;
-  if (typeof endpoint !== 'string' || !endpoint.startsWith('https://') || endpoint.length > 1000) {
-    return badRequest('A valid https push endpoint is required');
+  if (typeof endpoint !== 'string' || !isPushEndpoint(endpoint)) {
+    return badRequest('That is not a browser push endpoint');
   }
   if (typeof p256dh !== 'string' || typeof auth !== 'string' || !B64URL.test(p256dh) || !B64URL.test(auth)) {
     return badRequest('Subscription keys are missing');

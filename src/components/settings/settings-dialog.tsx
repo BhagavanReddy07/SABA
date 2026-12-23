@@ -26,6 +26,7 @@ import {
 import type { AccessToken, PublicConfig, User } from '@/lib/types';
 import type { ThemeMode } from '@/lib/use-theme';
 import { VOICE_LANGS } from '@/lib/prefs';
+import { useModal } from '@/components/ui/use-modal';
 import { ThemeModeSlider } from './theme-slider';
 
 export type SettingsTab = 'profile' | 'notifications' | 'connections' | 'voice' | 'privacy' | 'appearance';
@@ -136,22 +137,10 @@ function Dialog({
   initialTab,
 }: Props) {
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? 'profile');
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const logoutRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  // Focus the selected tab on open; hand focus back to whatever opened the dialog on close.
-  useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null;
-    document.querySelector<HTMLElement>('#settings-tabs [aria-selected="true"]')?.focus();
-    return () => opener?.focus();
-  }, []);
+  useModal(dialogRef, true, onClose);
 
   // Panels share one scroller — start each tab at the top.
   // Block body on purpose: newer Chromium's scrollTo() returns a Promise, and React would call it as a cleanup.
@@ -178,22 +167,13 @@ function Dialog({
     document.getElementById(`settings-tab-${next}`)?.focus();
   };
 
-  // aria-modal: Tab wraps between the first (close) and last (Log out) controls instead of leaving the dialog.
-  const trapTab = (e: React.KeyboardEvent) => {
-    if (e.key !== 'Tab') return;
-    const [edge, wrapTo] = e.shiftKey ? [closeRef, logoutRef] : [logoutRef, closeRef];
-    if (document.activeElement !== edge.current) return;
-    e.preventDefault();
-    wrapTo.current?.focus();
-  };
-
   return (
     <div
+      ref={dialogRef}
       className="fixed inset-0 z-[60] flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-title"
-      onKeyDown={trapTab}
     >
       <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} aria-hidden />
       <div className="animate-fade-up glass-deep relative flex h-[85dvh] max-h-[42rem] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-surface/95">
@@ -201,7 +181,7 @@ function Dialog({
           <h2 id="settings-title" className="font-display text-base font-bold">
             Settings
           </h2>
-          <button ref={closeRef} onClick={onClose} className="btn-icon" aria-label="Close settings">
+          <button onClick={onClose} className="btn-icon" aria-label="Close settings">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -222,6 +202,7 @@ function Dialog({
                 aria-selected={tab === key}
                 aria-controls={`settings-panel-${key}`}
                 tabIndex={tab === key ? 0 : -1}
+                data-autofocus={tab === key || undefined}
                 onClick={() => setTab(key)}
                 className={`flex shrink-0 items-center gap-2.5 whitespace-nowrap rounded-xl px-3 py-2 text-sm transition ${
                   tab === key ? 'bg-wash/[0.08] text-slate-100' : 'text-slate-400 hover:bg-wash/[0.04] hover:text-slate-200'
@@ -286,7 +267,6 @@ function Dialog({
 
         <div className="border-t border-edge p-2">
           <button
-            ref={logoutRef}
             onClick={onLogout}
             className="flex items-center gap-2 rounded-xl px-3 py-2 text-sm text-slate-400 transition hover:bg-wash/[0.06] hover:text-red-300"
           >

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, X } from 'lucide-react';
 import { stripCitations } from '@/lib/citations';
+import { useModal } from '@/components/ui/use-modal';
 
 // Minimal typing for the (webkit-prefixed) Web Speech API — the composer's shape plus abort and error codes.
 type SpeechRecognitionLike = {
@@ -28,6 +29,11 @@ function getSpeechRecognition(): (new () => SpeechRecognitionLike) | null {
 
 const LABEL = { listening: 'Listening…', thinking: 'Thinking…', speaking: 'Speaking…' };
 type Phase = keyof typeof LABEL;
+const PROBLEM = {
+  blocked: { label: 'Mic blocked', help: 'Allow microphone access for this site, then reopen talk mode.' },
+  language: { label: 'Language unavailable', help: 'This browser can’t recognize speech in your voice language. Pick another one in Settings.' },
+  network: { label: 'No connection', help: 'Speech recognition can’t reach its service. Check your connection, then reopen talk mode.' },
+};
 
 const SILENCE_MS = 1200; // a pause this long ends the user's turn
 const MIC_GAIN = 8; // speech RMS is ~0.05–0.15, so this fills the orb; raise it for quiet mics
@@ -101,7 +107,9 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
   const [speaking, setSpeaking] = useState(false);
   const [dropped, setDropped] = useState(false); // user barged in: say no more of this reply
   const [muted, setMuted] = useState(false);
-  const [blocked, setBlocked] = useState(false);
+  const [problem, setProblem] = useState<'blocked' | 'language' | 'network' | null>(null);
+  const [lost, setLost] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const recRef = useRef<SpeechRecognitionLike | null>(null);
   // Utterances queued or playing. Holding them also stops Chrome garbage-collecting one mid-speech,
@@ -111,6 +119,7 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
   const replyRef = useRef('');
   const streamingRef = useRef(false);
   const mutedRef = useRef(false);
+  const orbMicRef = useRef<(on: boolean) => void>(() => {});
   const phaseRef = useRef<Phase>('listening');
   const onSendRef = useRef(onSend);
 
@@ -122,11 +131,7 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
     onSendRef.current = onSend;
   });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  useModal(dialogRef, true, onClose);
 
   // The session: recognition that keeps restarting while open (unless muted), plus the mic-reactive orb.
   useEffect(() => {
@@ -137,6 +142,7 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
     let closed = false;
     let finals = ''; // the utterance so far
     let interim = '';
+    let networkErrors = 0;
     let echoUntil = 0; // results below this index were SABA's own voice
     let silence: ReturnType<typeof setTimeout> | undefined;
     let restart: ReturnType<typeof setTimeout> | undefined;
@@ -170,6 +176,7 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
     };
 
     rec.onresult = (event) => {
+      networkErrors = 0;
       interim = '';
       for (let i = Math.max(event.resultIndex, echoUntil); i < event.results.length; i++) {
         const { transcript } = event.results[i][0];
@@ -190,15 +197,23 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
       const heard = `${finals} ${interim}`.replace(/\s+/g, ' ').trim();
       clearTimeout(silence);
       if (!heard) return;
+      setLost(false);
       setCaption(heard);
       silence = setTimeout(flush, SILENCE_MS);
     };
     rec.onerror = (event) => {
       // A denied or missing mic won't fix itself: stop the restart loop and say so.
-      if (/not-allowed|audio-capture/.test(event.error)) {
-        rec.onend = null;
-        setBlocked(true);
-      }
+      const failure = /not-allowed|audio-capture/.test(event.error)
+        ? 'blocked'
+        : event.error === 'language-not-supported'
+          ? 'language'
+          : event.error === 'network' && ++networkErrors >= 3
+            ? 'network'
+            : null;
+      if (!failure) return;
+      rec.onend = null;
+      setProblem(failure);
+      orbMicRef.current(false);
     };
     rec.onend = () => {
       echoUntil = 0; // result indices restart with each recognition session
@@ -219,19 +234,28 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
       if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) drawOrb(ctx, 0.3);
       else {
         // This stream only drives the orb; recognition captures the mic on its own.
-        navigator.mediaDevices
-          ?.getUserMedia({ audio: true })
-          .then((s) => {
-            if (closed) {
-              s.getTracks().forEach((t) => t.stop());
-              return;
-            }
-            stream = s;
-            audio = new AudioContext();
-            analyser = audio.createAnalyser();
-            audio.createMediaStreamSource(s).connect(analyser);
-          })
-          .catch(() => {}); // no mic access: the orb keeps its synthetic pulse
+        let wanted = 0;
+        orbMicRef.current = (on) => {
+          const request = ++wanted;
+          stream?.getTracks().forEach((t) => t.stop());
+          void audio?.close();
+          stream = audio = analyser = undefined;
+          if (!on) return;
+          navigator.mediaDevices
+            ?.getUserMedia({ audio: true })
+            .then((s) => {
+              if (closed || request !== wanted) {
+                s.getTracks().forEach((t) => t.stop());
+                return;
+              }
+              stream = s;
+              audio = new AudioContext();
+              analyser = audio.createAnalyser();
+              audio.createMediaStreamSource(s).connect(analyser);
+            })
+            .catch(() => {}); // no mic access: the orb keeps its synthetic pulse
+        };
+        orbMicRef.current(true);
         const samples = new Float32Array(2048);
         let level = 0;
         const frame = (now: number) => {
@@ -264,8 +288,8 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
       recRef.current = null;
       queueRef.current = [];
       window.speechSynthesis.cancel();
-      stream?.getTracks().forEach((t) => t.stop());
-      void audio?.close();
+      orbMicRef.current(false);
+      orbMicRef.current = () => {};
       // Forget the reply too, so a StrictMode remount voices it again from the top.
       streamingRef.current = false;
       setSpeaking(false);
@@ -280,8 +304,10 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
     if (started) {
       queuedRef.current = 0;
       replyRef.current = '';
+      setLost(false);
     }
     if (liveReply) replyRef.current = liveReply; // kept in case the caller clears it as the stream completes
+    if (ended && !replyRef.current) setLost(true);
     if (dropped || !(streaming || ended)) return;
     const rest = replyRef.current.slice(queuedRef.current);
     // Mid-stream, stop at the last sentence end: a trailing '.' may be the "3." of "3.14".
@@ -311,6 +337,7 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
   const toggleMute = () => {
     mutedRef.current = !muted;
     setMuted(!muted);
+    orbMicRef.current(muted && !problem);
     if (!muted) recRef.current?.stop();
     else {
       try {
@@ -323,10 +350,11 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
 
   const supported = getSpeechRecognition() !== null;
   const reply = speakable(liveReply);
-  const label = blocked ? 'Mic blocked' : muted && phase === 'listening' ? 'Muted' : LABEL[phase];
+  const label = problem ? PROBLEM[problem].label : muted && phase === 'listening' ? 'Muted' : LABEL[phase];
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label="Talk mode"
@@ -340,9 +368,14 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
               {label}
             </p>
             <div className="min-h-[6rem] space-y-3">
-              {(blocked || caption) && (
+              {(problem || caption) && (
                 <p className="text-lg text-slate-200">
-                  {blocked ? 'Allow microphone access for this site, then reopen talk mode.' : caption}
+                  {problem ? PROBLEM[problem].help : caption}
+                </p>
+              )}
+              {lost && (
+                <p role="alert" className="text-sm text-red-400">
+                  No reply came through. End talk mode to check the chat.
                 </p>
               )}
               {reply && (
@@ -372,7 +405,7 @@ function TalkSession({ onClose, onSend, liveReply, streaming, lang }: Props) {
             onClick={onClose}
             className="btn-ghost !rounded-full !p-3.5"
             aria-label="End talk mode"
-            autoFocus
+            data-autofocus
           >
             <X className="h-5 w-5" />
           </button>

@@ -28,13 +28,22 @@ reviewed by the repository owner, and `main` auto-deploys to production
    npm run lint
    npm test            # unit tests (node:test via tsx)
    npm run build
+   npm run test:db     # database tests (needs TEST_DATABASE_URL, see below)
    npm run test:e2e    # browser smoke test (needs Postgres from `npm run setup`)
+   ```
+   The database tests write to whatever `TEST_DATABASE_URL` points at, so give them
+   their own database. With the Docker Postgres running:
+   ```bash
+   docker compose exec postgres createdb -U saba saba_test
+   export TEST_DATABASE_URL=postgresql://saba:saba_password@localhost:5432/saba_test
+   DATABASE_URL=$TEST_DATABASE_URL npm run db:init
+   npm run test:db
    ```
    Changing memory behaviour (recall, reconcile, consolidation)? Run SABA Bench too
    (`npm run eval`, see the README) and include the before/after table in your PR.
 5. **Push and open a Pull Request** against `main`. Fill in the PR template.
-   CI runs the same checks (typecheck, lint, unit tests, build, then the browser
-   smoke test against a Postgres service). Vercel attaches a **preview
+   CI runs the same checks (typecheck, lint, unit tests, build, then the database
+   tests and browser smoke test against a Postgres service). Vercel attaches a **preview
    deployment** to your PR so the change can be tried live before merging.
 6. **Review & merge** — the owner reviews every PR. Once approved and merged,
    `main` deploys to production automatically.
@@ -48,5 +57,5 @@ reviewed by the repository owner, and `main` auto-deploys to production
   lives in `src/server/db.ts`; schema changes go in `scripts/init.sql` and must be
   idempotent and additive.
 - Logic with branches (parsers, tokens, ranking, money/security paths) gets a small
-  `*.test.ts` next to it.
+  `*.test.ts` next to it. Behaviour that lives in SQL is tested in `tests/db/`.
 - Never commit secrets — `.env` is gitignored for a reason.

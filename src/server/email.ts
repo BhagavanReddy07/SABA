@@ -4,6 +4,7 @@
 
 import { hmac, signToken, verifyToken } from './tokens';
 import type { DbUser, DueTask } from './db';
+import { recurrenceLabel } from '@/lib/recurrence';
 
 // --- Account links ---
 
@@ -99,7 +100,9 @@ const firstName = (name: string) => escapeHtml(name.split(' ')[0] || name);
 export function reminderEmail(task: DueTask, baseUrl: string): { subject: string; html: string } {
   const completeUrl = `${baseUrl}/api/tasks/act?token=${createTaskActionToken(task.id, 'complete')}`;
   const snoozeUrl = `${baseUrl}/api/tasks/act?token=${createTaskActionToken(task.id, 'snooze')}`;
-  const due = task.dueAt ? formatDue(task.dueAt, task.userTimezone) : '';
+  const due = task.dueAt
+    ? `${formatDue(task.dueAt, task.userTimezone)}${task.recurrence ? ` · ${recurrenceLabel(task.recurrence)}` : ''}`
+    : '';
   return {
     subject: `⏰ Reminder: ${task.content.slice(0, 60)}`,
     html: layout(

@@ -19,9 +19,12 @@ import {
   searchMessages,
   supersedeMemory,
   deleteMemory,
+  editMemory,
   touchMemories,
+  type MessageHit,
   type MemoryInput,
 } from '../db';
+import { stripCitations } from '@/lib/citations';
 import { monthDayFrom } from '@/lib/format';
 import { embed, embedMany, generateJson, hasChatKey } from '../llm';
 import { appendToWindow, getWindow, type WorkingMemoryEntry } from './working';
@@ -35,7 +38,11 @@ export type Tiers = { t1: boolean; t2: boolean; t3: boolean };
 const ALL_TIERS: Tiers = { t1: true, t2: true, t3: true };
 
 export function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
-  return Promise.race([promise, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 async function timed<T>(promise: Promise<T>): Promise<[T, number]> {
@@ -47,13 +54,22 @@ async function timed<T>(promise: Promise<T>): Promise<[T, number]> {
 // --- Text relevance (keyword side of hybrid retrieval) ---
 
 const STOPWORDS = new Set(
-  'the a an and or but of to in on at for with is are was were be been am i me my you your we our it its this that what who how when where why do does did can could would should will user users has have had not'.split(' ')
+  'the a an and or but of to in on at for with is are was were be been am i me my you your we our it its this that what who how when where why do does did can could would should will user users has have had not about say said tell told ask asked any some from into they them their there then'.split(' ')
 );
 
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー\p{Script=Thai}]+/gu;
+
+export const unspacedRuns = (text: string): string[] => text.match(UNSPACED) ?? [];
+
+export function unspacedPairs(text: string): string[] {
+  const pairs = unspacedRuns(text).flatMap((run) => Array.from({ length: run.length - 1 }, (_, i) => run.slice(i, i + 2)));
+  const content = pairs.filter((p) => !/\p{Script=Hiragana}/u.test(p));
+  return [...new Set(content.length ? content : pairs)].slice(0, 40);
+}
+
 export function tokens(text: string): Set<string> {
-  return new Set(
-    (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => w.length > 2 && !STOPWORDS.has(w))
-  );
+  const words = text.toLowerCase().replace(UNSPACED, ' ').match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+  return new Set([...words.filter((w) => w.length > 2 && !STOPWORDS.has(w)), ...unspacedPairs(text)]);
 }
 
 /** Share of the fact's words that also appear in the query (0–1). */
@@ -66,7 +82,7 @@ export function overlap(query: Set<string>, fact: Set<string>): number {
 
 /** Prefix-matching tsquery from free text: "sister birth" → 'sister:* & birth:*'. */
 export function toTsQuery(text: string, mode: '&' | '|' = '&'): string | null {
-  const words = (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 8);
+  const words = (text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).slice(0, 8);
   return words.length ? words.map((w) => `${w}:*`).join(` ${mode} `) : null;
 }
 
@@ -97,7 +113,7 @@ type Resolved = {
   moments: SourceItem[];
 };
 
-async function resolveHits(userId: string, hits: VectorHit[], excludeConversationId?: string): Promise<Resolved> {
+async function resolveHits(userId: string, hits: VectorHit[], inWindow: (m: MessageHit) => boolean = () => false): Promise<Resolved> {
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const score = new Map(hits.map((h) => [h.id, h.score]));
   const messageIds = hits.map((h) => h.id).filter((id) => uuid.test(id));
@@ -115,8 +131,8 @@ async function resolveHits(userId: string, hits: VectorHit[], excludeConversatio
 
   const out: Resolved = { factScores: new Map(), formerly: [], moments: [] };
   for (const m of messages) {
-    if (m.conversationId === excludeConversationId) continue; // already in the working window
-    const reply = m.reply ? ` | SABA: ${m.reply.slice(0, 280)}` : '';
+    if (inWindow(m)) continue;
+    const reply = m.reply ? ` | SABA: ${stripCitations(m.reply).slice(0, 280)}` : '';
     out.moments.push({
       kind: 'moment',
       content: `User: ${m.content.slice(0, 400)}${reply}`,
@@ -159,10 +175,36 @@ async function resolveHits(userId: string, hits: VectorHit[], excludeConversatio
   return out;
 }
 
-async function semanticRecall(userId: string, query: string, excludeConversationId: string): Promise<Resolved> {
+async function semanticRecall(
+  userId: string,
+  query: string,
+  conversationId: string,
+  window: Promise<WorkingMemoryEntry[]>
+): Promise<Resolved> {
   if (!(await vectorStore())) return { factScores: new Map(), formerly: [], moments: [] };
   const hits = await queryVectors(userId, await embed(query), 14, ['message', 'memory', 'doc']);
-  return resolveHits(userId, hits, excludeConversationId);
+  const seen = new Set((await window).filter((m) => m.role === 'user').map((m) => m.content));
+  return resolveHits(userId, hits, (m) => m.conversationId === conversationId && seen.has(clip(m.content)));
+}
+
+const MAX_WINDOW_CHARS = 9000;
+const clip = (text: string) => (text.length > 2000 ? `${text.slice(0, 2000)}…` : text);
+const clipMiddle = (text: string) => (text.length > 2000 ? `${text.slice(0, 1000)}\n…\n${text.slice(-1000)}` : text);
+
+/**
+ * The newest turns that fit ~9k characters (long messages clipped) — free-tier models allow only
+ * a few thousand tokens per minute, and older context is still reachable through recall.
+ */
+function fitWindow(window: WorkingMemoryEntry[]): WorkingMemoryEntry[] {
+  const out: WorkingMemoryEntry[] = [];
+  let total = 0;
+  for (const m of [...window].reverse()) {
+    const content = m.role === 'assistant' ? clipMiddle(stripCitations(m.content)) : clip(m.content);
+    if (total + content.length > MAX_WINDOW_CHARS && out.length) break;
+    total += content.length;
+    out.unshift({ role: m.role, content });
+  }
+  return out;
 }
 
 // --- Recall ---
@@ -184,14 +226,15 @@ export async function recall(
   // Greetings and acks ("hey", "ok", "thanks") carry nothing worth a cross-conversation lookup.
   const worthSemantic = query.trim().length >= 12;
   const empty: Resolved = { factScores: new Map(), formerly: [], moments: [] };
+  const recent = tiers.t1 ? getWindow(conversationId).then(fitWindow) : Promise.resolve([] as WorkingMemoryEntry[]);
 
   const [[window, t1], [facts, t2], [semantic, t3]] = await Promise.all([
-    timed(tiers.t1 ? getWindow(conversationId) : Promise.resolve([] as WorkingMemoryEntry[])),
+    timed(recent),
     timed(tiers.t2 ? listCurrentFacts(userId).catch(() => [] as Memory[]) : Promise.resolve([] as Memory[])),
     // Tier 3 is on the critical path before the first token — cap it rather than make the user wait.
     timed(
       tiers.t3 && worthSemantic
-        ? withTimeout(semanticRecall(userId, query, conversationId).catch(() => empty), 1500, empty)
+        ? withTimeout(semanticRecall(userId, query, conversationId, recent).catch(() => empty), 1500, empty)
         : Promise.resolve(empty)
     ),
   ]);
@@ -257,7 +300,7 @@ export function worthExtracting(text: string): boolean {
 export async function remember(args: {
   userId: string;
   conversationId: string;
-  incognito: boolean;
+  private: boolean;
   userMessage: { id: string; content: string };
   assistantContent: string;
   defer: Defer;
@@ -266,7 +309,7 @@ export async function remember(args: {
   const none = { update: Promise.resolve(null) };
   await appendToWindow(conversationId, { role: 'user', content: userMessage.content });
   await appendToWindow(conversationId, { role: 'assistant', content: assistantContent });
-  if (args.incognito) return none;
+  if (args.private) return none;
 
   // Embed the exchange once — it indexes the message and finds related facts for reconciliation.
   const vector: Promise<number[] | null> = vectorStore().then((store) =>
@@ -410,6 +453,17 @@ export async function addManualMemory(
   return saved;
 }
 
+export async function correctMemory(
+  userId: string,
+  id: string,
+  content: string,
+  defer: Defer
+): Promise<Memory | 'duplicate' | null> {
+  const memory = await editMemory(id, userId, content, monthDayFrom(content));
+  if (memory && memory !== 'duplicate') defer(indexMemories(userId, [memory]));
+  return memory;
+}
+
 /** Hard delete — Postgres row and its Tier 3 vector. */
 export async function forgetMemories(userId: string, ids: string[], restorePredecessor = false): Promise<string[]> {
   const gone: string[] = [];
@@ -419,10 +473,17 @@ export async function forgetMemories(userId: string, ids: string[], restorePrede
 }
 
 /** Finds current facts matching a description — vector similarity, falling back to keywords. */
-export async function findFacts(userId: string, description: string, limit = 3): Promise<Memory[]> {
+export async function findFacts(
+  userId: string,
+  description: string,
+  limit = 5
+): Promise<{ exact: Memory | null; candidates: Memory[] }> {
   const facts = await listCurrentFacts(userId);
-  if (!facts.length) return [];
   const q = tokens(description);
+  const same = facts.find((f) => f.content.toLowerCase() === description.trim().toLowerCase());
+  const covering = q.size ? facts.filter((f) => [...q].every((w) => tokens(f.content).has(w))) : [];
+  const exact = same ?? (covering.length === 1 ? covering[0] : null);
+  if (exact || !facts.length) return { exact, candidates: [] };
   const scores = new Map<string, number>();
   if (await vectorStore()) {
     try {
@@ -433,7 +494,7 @@ export async function findFacts(userId: string, description: string, limit = 3):
       // keyword matching below still works
     }
   }
-  return facts
+  const candidates = facts
     .map((f) => {
       const vec = scores.get(f.id) ?? 0;
       return { f, s: Math.max(vec >= 0.62 ? vec : 0, overlap(q, tokens(f.content)) >= 0.5 ? 0.6 : 0) };
@@ -442,6 +503,7 @@ export async function findFacts(userId: string, description: string, limit = 3):
     .sort((a, b) => b.s - a.s)
     .slice(0, limit)
     .map((x) => x.f);
+  return { exact: null, candidates };
 }
 
 // --- Search (hybrid: Postgres full-text + Tier 3 vectors, fused with Reciprocal Rank Fusion) ---
@@ -450,10 +512,11 @@ const rrf = (rank: number) => 1 / (60 + rank);
 
 /** Deep memory search for the `search_memory` tool and MCP: messages, facts and documents. */
 export async function searchMemory(userId: string, query: string): Promise<SourceItem[]> {
-  const tsq = toTsQuery(query, '|');
+  const tsq = toTsQuery([...tokens(query)].join(' ') || query, '|');
+  const pieces = unspacedPairs(query);
   const [fts, ftsDocs, facts, semantic] = await Promise.all([
-    tsq ? searchMessages(userId, tsq, 10) : Promise.resolve([]),
-    tsq ? searchDocChunks(userId, tsq, 5) : Promise.resolve([]),
+    tsq ? searchMessages(userId, tsq, 10, { pieces }) : Promise.resolve([]),
+    tsq ? searchDocChunks(userId, tsq, 5, pieces) : Promise.resolve([]),
     listCurrentFacts(userId),
     vectorStore().then(async (store) =>
       store ? resolveHits(userId, await queryVectors(userId, await embed(query), 12, ['message', 'memory', 'doc'])) : null
@@ -508,7 +571,7 @@ export async function searchMemory(userId: string, query: string): Promise<Sourc
 export async function searchChats(userId: string, query: string) {
   const tsq = toTsQuery(query, '&');
   const [fts, semantic] = await Promise.all([
-    tsq ? searchMessages(userId, tsq, 20) : Promise.resolve([]),
+    tsq ? searchMessages(userId, tsq, 20, { includeIncognito: true, pieces: unspacedRuns(query), every: true }) : Promise.resolve([]),
     query.trim().length >= 4
       ? vectorStore()
           .then(async (store) => (store ? queryVectors(userId, await embed(query), 10, ['message']) : []))

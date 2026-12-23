@@ -7,6 +7,20 @@ import type { PushSubscriptionRow } from './db';
 export const hasPush = (): boolean => Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY);
 export const vapidPublicKey = (): string | null => (hasPush() ? process.env.VAPID_PUBLIC_KEY! : null);
 
+const PUSH_SERVICES = [
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'push.services.mozilla.com',
+  'push.apple.com',
+  'notify.windows.com',
+];
+
+export function isPushEndpoint(endpoint: string): boolean {
+  if (endpoint.length > 1000 || !URL.canParse(endpoint)) return false;
+  const { protocol, hostname, port } = new URL(endpoint);
+  return protocol === 'https:' && !port && PUSH_SERVICES.some((host) => hostname === host || hostname.endsWith(`.${host}`));
+}
+
 const b64u = (b: Buffer) => b.toString('base64url');
 const hkdf = (ikm: Buffer, salt: Buffer, info: Buffer, length: number) =>
   Buffer.from(hkdfSync('sha256', ikm, salt, info, length));

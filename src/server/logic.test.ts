@@ -10,6 +10,7 @@ import { chunkPages } from './documents';
 import { memoryInput, rankFacts, toTsQuery, worthExtracting } from './memory';
 import { toTelegramHtml } from './telegram';
 import { parseJsonLoose } from './llm';
+import { actionUrl } from '../lib/actions';
 
 // Every module reads AUTH_SECRET lazily, at call time.
 process.env.AUTH_SECRET = 'test-secret-for-unit-tests-only';
@@ -106,4 +107,9 @@ test('lenient JSON parsing survives fences and prose', () => {
   assert.deepEqual(parseJsonLoose('```json\n{"ops":[]}\n```'), { ops: [] });
   assert.deepEqual(parseJsonLoose('Here you go: {"ops":[{"op":"add"}]} hope that helps'), { ops: [{ op: 'add' }] });
   assert.throws(() => parseJsonLoose('no json here'));
+});
+
+test('a mail recipient cannot smuggle extra mailto fields', () => {
+  assert.equal(actionUrl({ type: 'mail', to: 'a@b.com?bcc=x@y.com', subject: 'hi' }), 'mailto:a@b.com%3Fbcc%3Dx@y.com?subject=hi');
+  assert.equal(actionUrl({ type: 'mail', to: 'a@b.com,c@d.com' }), 'mailto:a@b.com,c@d.com');
 });

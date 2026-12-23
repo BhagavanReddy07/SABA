@@ -1,4 +1,5 @@
 import { Pool, type PoolClient } from 'pg';
+import { nextOccurrence } from '@/lib/recurrence';
 import type {
   AccessToken,
   Consolidation,
@@ -9,6 +10,7 @@ import type {
   Memory,
   MessageMeta,
   Message,
+  Recurrence,
   SearchHit,
   Task,
   User,
@@ -19,8 +21,11 @@ const globalForDb = globalThis as unknown as { pgPool?: Pool };
 
 export const pool =
   globalForDb.pgPool ??
-  new Pool({ connectionString: process.env.DATABASE_URL });
+  new Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 10_000 });
 
+if (!pool.listenerCount('error')) {
+  pool.on('error', (err) => console.warn('[db] idle connection lost:', err.message));
+}
 if (process.env.NODE_ENV !== 'production') globalForDb.pgPool = pool;
 
 const iso = (d: Date | null | undefined): string | null => (d ? d.toISOString() : null);
@@ -125,12 +130,30 @@ export async function createGoogleUser(email: string, name: string, googleId: st
   return (await getUserById(rows[0].id))!;
 }
 
-/** Attach a Google ID to an existing account (first Google sign-in) — Google verified the email. */
-export async function linkGoogleId(userId: string, googleId: string): Promise<void> {
-  await pool.query(
-    `UPDATE users SET google_id = $2, email_verified_at = COALESCE(email_verified_at, now()) WHERE id = $1`,
-    [userId, googleId]
+async function revokeUnprovenAccess(client: PoolClient, userId: string): Promise<void> {
+  const { rowCount } = await client.query(
+    `UPDATE users SET password_hash = NULL, session_version = session_version + 1,
+       telegram_chat_id = NULL, telegram_conversation_id = NULL,
+       telegram_link_code = NULL, telegram_link_expires_at = NULL
+     WHERE id = $1 AND email_verified_at IS NULL`,
+    [userId]
   );
+  if (!rowCount) return;
+  await client.query(`DELETE FROM access_tokens WHERE user_id = $1`, [userId]);
+  await client.query(`DELETE FROM push_subscriptions WHERE user_id = $1`, [userId]);
+  await client.query(`DELETE FROM google_tokens WHERE user_id = $1`, [userId]);
+}
+
+/** Attach a Google ID to an existing account (first Google sign-in) — Google verified the email. */
+export async function linkGoogleId(userId: string, googleId: string): Promise<DbUser> {
+  await transaction(async (client) => {
+    await revokeUnprovenAccess(client, userId);
+    await client.query(
+      `UPDATE users SET google_id = $2, email_verified_at = COALESCE(email_verified_at, now()) WHERE id = $1`,
+      [userId, googleId]
+    );
+  });
+  return (await getUserById(userId))!;
 }
 
 export async function setUserTimezone(id: string, timezone: string): Promise<void> {
@@ -161,12 +184,15 @@ export async function markEmailVerified(id: string, email: string): Promise<bool
 
 /** Password reset: new hash, every existing session revoked, and the email counts as verified. */
 export async function setPassword(id: string, passwordHash: string): Promise<DbUser> {
-  await pool.query(
-    `UPDATE users SET password_hash = $2, session_version = session_version + 1,
-       email_verified_at = COALESCE(email_verified_at, now())
-     WHERE id = $1`,
-    [id, passwordHash]
-  );
+  await transaction(async (client) => {
+    await revokeUnprovenAccess(client, id);
+    await client.query(
+      `UPDATE users SET password_hash = $2, session_version = session_version + 1,
+         email_verified_at = COALESCE(email_verified_at, now())
+       WHERE id = $1`,
+      [id, passwordHash]
+    );
+  });
   return (await getUserById(id))!;
 }
 
@@ -288,40 +314,49 @@ export async function touchConversation(id: string): Promise<void> {
   await pool.query(`UPDATE conversations SET updated_at = now() WHERE id = $1`, [id]);
 }
 
-/** Deletes the conversation; returns its user-message ids so their Tier 3 vectors can go too. */
+/** Deletes the conversation and its summary; returns their Tier 3 vector ids so those can go too. */
 export async function deleteConversation(id: string, userId: string): Promise<string[]> {
-  const { rows } = await pool.query(
-    `SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id
-     WHERE c.id = $1 AND c.user_id = $2 AND m.role = 'user'`,
-    [id, userId]
-  );
-  await pool.query(`DELETE FROM conversations WHERE id = $1 AND user_id = $2`, [id, userId]);
-  return rows.map((r) => r.id);
+  return transaction(async (client) => {
+    const { rows } = await client.query(
+      `SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id
+       WHERE c.id = $1 AND c.user_id = $2 AND m.role = 'user'`,
+      [id, userId]
+    );
+    const summaries = await client.query(
+      `DELETE FROM memories WHERE user_id = $2 AND category = 'summary'
+         AND source_message_id IN (SELECT id FROM messages WHERE conversation_id = $1)
+       RETURNING id`,
+      [id, userId]
+    );
+    await client.query(`DELETE FROM conversations WHERE id = $1 AND user_id = $2`, [id, userId]);
+    return [...rows.map((r) => r.id), ...summaries.rows.map((r) => `memory-${r.id}`)];
+  });
 }
 
 export async function setConversationShared(
   id: string,
   userId: string,
   shared: boolean
-): Promise<Conversation | null> {
+): Promise<{ conversation: Conversation; sharedAt: number } | null> {
   const { rows } = await pool.query(
     `UPDATE conversations SET shared_at = CASE WHEN $3 THEN COALESCE(shared_at, now()) ELSE NULL END
      WHERE id = $1 AND user_id = $2 RETURNING *`,
     [id, userId, shared]
   );
-  return rows[0] ? toConversation(rows[0]) : null;
+  return rows[0] ? { conversation: toConversation(rows[0]), sharedAt: rows[0].shared_at?.getTime() ?? 0 } : null;
 }
 
 /** Public read of a shared conversation (null once the owner stops sharing). */
 export async function getSharedConversation(
-  id: string
+  id: string,
+  sharedAt?: number
 ): Promise<{ conversation: Conversation; owner: string; messages: Message[] } | null> {
   const { rows } = await pool.query(
     `SELECT c.*, u.name AS owner FROM conversations c JOIN users u ON u.id = c.user_id
      WHERE c.id = $1 AND c.shared_at IS NOT NULL`,
     [id]
   );
-  if (!rows[0]) return null;
+  if (!rows[0] || (sharedAt !== undefined && rows[0].shared_at.getTime() !== sharedAt)) return null;
   return {
     conversation: toConversation(rows[0]),
     owner: rows[0].owner,
@@ -437,28 +472,41 @@ export async function resolveMessageHits(userId: string, ids: string[]): Promise
   }));
 }
 
+const PIECE_HITS = (column: string, param: string) =>
+  `LATERAL (SELECT count(*)::int AS hits FROM unnest(${param}::text[]) piece WHERE position(piece IN ${column}) > 0) s`;
+
+function pieceSnippet(content: string, pieces: string[]): string | null {
+  const piece = pieces.find((p) => content.includes(p));
+  if (!piece) return null;
+  const at = content.indexOf(piece);
+  const from = Math.max(at - 30, 0);
+  const to = at + piece.length;
+  return `${from ? '…' : ''}${content.slice(from, at)}«${piece}»${content.slice(to, to + 60)}${content.length > to + 60 ? '…' : ''}`;
+}
+
 /** Full-text search over every message the user has sent or received. */
 export async function searchMessages(
   userId: string,
   tsquery: string,
-  limit: number
+  limit: number,
+  { includeIncognito = false, pieces = [] as string[], every = false } = {}
 ): Promise<(SearchHit & { rank: number; content: string })[]> {
   const { rows } = await pool.query(
     `SELECT m.id, m.conversation_id, m.role, m.content, m.created_at, c.title,
        ts_headline('simple', m.content, q, 'StartSel=«,StopSel=»,MaxWords=24,MinWords=8,MaxFragments=1') AS snippet,
-       ts_rank(m.search, q) AS rank
+       ts_rank(m.search, q) + s.hits AS rank
      FROM messages m JOIN conversations c ON c.id = m.conversation_id,
-          to_tsquery('simple', $2) q
-     WHERE c.user_id = $1 AND m.search @@ q
+          to_tsquery('simple', $2) q, ${PIECE_HITS('m.content', '$5')}
+     WHERE c.user_id = $1 AND (m.search @@ q OR s.hits >= $6) AND ($4 OR NOT c.incognito)
      ORDER BY rank DESC, m.created_at DESC LIMIT $3`,
-    [userId, tsquery, limit]
+    [userId, tsquery, limit, includeIncognito, pieces, every && pieces.length ? pieces.length : 1]
   );
   return rows.map((r) => ({
     conversationId: r.conversation_id,
     conversationTitle: r.title,
     messageId: r.id,
     role: r.role,
-    snippet: r.snippet,
+    snippet: r.snippet.includes('«') ? r.snippet : pieceSnippet(r.content, pieces) ?? r.snippet,
     content: r.content,
     createdAt: r.created_at.toISOString(),
     rank: Number(r.rank),
@@ -590,11 +638,38 @@ export async function listConversationSummaries(userId: string, conversationId: 
 }
 
 export async function supersedeMemory(oldId: string, newId: string, userId: string): Promise<void> {
-  await pool.query(
-    `UPDATE memories SET valid_to = now(), superseded_by = $2, updated_at = now()
-     WHERE id = $1 AND user_id = $3 AND id <> $2`,
-    [oldId, newId, userId]
-  );
+  await transaction(async (client) => {
+    const { rowCount } = await client.query(
+      `UPDATE memories SET valid_to = now(), superseded_by = $2, updated_at = now()
+       WHERE id = $1 AND user_id = $3 AND id <> $2`,
+      [oldId, newId, userId]
+    );
+    if (rowCount) {
+      await client.query(`UPDATE goal_logs SET memory_id = $2 WHERE memory_id = $1 AND user_id = $3`, [oldId, newId, userId]);
+    }
+  });
+}
+
+export async function editMemory(
+  id: string,
+  userId: string,
+  content: string,
+  eventDate: string | null
+): Promise<Memory | 'duplicate' | null> {
+  const normalized = content.trim().replace(/\s+/g, ' ');
+  try {
+    const { rowCount } = await pool.query(
+      `UPDATE memories SET content = $3, event_date = $4, source = 'manual', source_message_id = NULL, updated_at = now(),
+         entities = ARRAY(SELECT e FROM unnest(entities) e WHERE position(lower(e) IN lower($3)) > 0)
+       WHERE id = $1 AND user_id = $2 AND valid_to IS NULL`,
+      [id, userId, normalized, eventDate]
+    );
+    if (!rowCount) return null;
+  } catch (err) {
+    if ((err as { code?: string }).code === '23505') return 'duplicate';
+    throw err;
+  }
+  return (await getMemoriesByIds(userId, [id]))[0] ?? null;
 }
 
 export async function retireMemory(id: string, userId: string): Promise<void> {
@@ -610,15 +685,24 @@ export async function retireMemory(id: string, userId: string): Promise<void> {
  * Returns whether a row was deleted.
  */
 export async function deleteMemory(id: string, userId: string, restorePredecessor = false): Promise<boolean> {
-  if (restorePredecessor) {
-    await pool.query(
-      `UPDATE memories SET valid_to = NULL, superseded_by = NULL, updated_at = now()
-       WHERE superseded_by = $1 AND user_id = $2`,
-      [id, userId]
-    );
-  }
-  const { rowCount } = await pool.query(`DELETE FROM memories WHERE id = $1 AND user_id = $2`, [id, userId]);
-  return (rowCount ?? 0) > 0;
+  return transaction(async (client) => {
+    if (restorePredecessor) {
+      await client.query(
+        `UPDATE goal_logs SET memory_id = p.id FROM (
+           SELECT id FROM memories WHERE superseded_by = $1 AND user_id = $2
+           ORDER BY (category = 'goal') DESC, created_at DESC LIMIT 1
+         ) p WHERE goal_logs.memory_id = $1 AND goal_logs.user_id = $2`,
+        [id, userId]
+      );
+      await client.query(
+        `UPDATE memories SET valid_to = NULL, superseded_by = NULL, updated_at = now()
+         WHERE superseded_by = $1 AND user_id = $2`,
+        [id, userId]
+      );
+    }
+    const { rowCount } = await client.query(`DELETE FROM memories WHERE id = $1 AND user_id = $2`, [id, userId]);
+    return (rowCount ?? 0) > 0;
+  });
 }
 
 /** Facts saved by a tool mid-reply get their source once the user message is stored. */
@@ -690,6 +774,7 @@ function toTask(row: any): Task {
     kind: row.kind,
     priority: row.priority,
     dueAt: iso(row.due_at),
+    recurrence: row.recurrence ?? null,
     completedAt: iso(row.completed_at),
     createdAt: row.created_at.toISOString(),
   };
@@ -713,12 +798,32 @@ export async function recentSimilarReminders(userId: string, dueAt: string | nul
 
 export async function createTask(
   userId: string,
-  task: { content: string; kind?: Task['kind']; priority?: Task['priority']; dueAt?: string | null }
+  task: {
+    content: string;
+    kind?: Task['kind'];
+    priority?: Task['priority'];
+    dueAt?: string | null;
+    recurrence?: Recurrence | null;
+    timezone?: string;
+  }
 ): Promise<Task> {
+  const dueAt = task.dueAt ?? null;
+  const recurrence = dueAt ? (task.recurrence ?? null) : null;
+  const timezone = task.timezone ?? 'UTC';
   const { rows } = await pool.query(
-    `INSERT INTO tasks (user_id, content, kind, priority, due_at)
-     VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-    [userId, task.content, task.kind ?? 'task', task.priority ?? 'medium', task.dueAt ?? null]
+    `INSERT INTO tasks (user_id, content, kind, priority, due_at, recurrence, recur_start, recur_timezone, next_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+    [
+      userId,
+      task.content,
+      task.kind ?? 'task',
+      task.priority ?? 'medium',
+      dueAt,
+      recurrence,
+      recurrence && dueAt,
+      recurrence && timezone,
+      recurrence && dueAt && nextOccurrence(dueAt, recurrence, timezone, Date.parse(dueAt)),
+    ]
   );
   return toTask(rows[0]);
 }
@@ -732,13 +837,63 @@ export async function listTasks(userId: string): Promise<Task[]> {
   return rows.map(toTask);
 }
 
-export async function setTaskCompleted(id: string, userId: string, completed: boolean): Promise<Task | null> {
-  const { rows } = await pool.query(
-    `UPDATE tasks SET completed_at = CASE WHEN $3 THEN now() ELSE NULL END
-     WHERE id = $1 AND user_id = $2 RETURNING *`,
-    [id, userId, completed]
+async function moveOccurrence(client: PoolClient, row: any, dueAt: string): Promise<Task> {
+  const following = nextOccurrence(row.recur_start.toISOString(), row.recurrence, row.recur_timezone, Date.parse(dueAt));
+  const { rows } = await client.query(
+    `UPDATE tasks SET due_at = $2, next_at = $3, reminded_at = NULL, remind_claimed_at = NULL WHERE id = $1 RETURNING *`,
+    [row.id, dueAt, following]
   );
-  return rows[0] ? toTask(rows[0]) : null;
+  return toTask(rows[0]);
+}
+
+function upcomingOccurrence(row: any): string {
+  const now = Date.now();
+  return row.next_at.getTime() > now
+    ? row.next_at.toISOString()
+    : nextOccurrence(row.recur_start.toISOString(), row.recurrence, row.recur_timezone, now);
+}
+
+export async function setTaskCompleted(
+  id: string,
+  userId: string,
+  completed: boolean,
+  seenDueAt?: string
+): Promise<Task | null> {
+  return transaction(async (client) => {
+    const { rows } = await client.query(`SELECT * FROM tasks WHERE id = $1 AND user_id = $2 FOR UPDATE`, [id, userId]);
+    if (!rows[0]) return null;
+    if (rows[0].recurrence) {
+      const alreadyMoved = seenDueAt !== undefined && seenDueAt !== iso(rows[0].due_at);
+      return completed && !alreadyMoved ? moveOccurrence(client, rows[0], upcomingOccurrence(rows[0])) : toTask(rows[0]);
+    }
+    const { rows: updated } = await client.query(
+      `UPDATE tasks SET completed_at = CASE WHEN $2 THEN now() ELSE NULL END WHERE id = $1 RETURNING *`,
+      [id, completed]
+    );
+    return toTask(updated[0]);
+  });
+}
+
+export async function advanceMissedOccurrences(): Promise<number> {
+  return transaction(async (client) => {
+    const { rows } = await client.query(
+      `SELECT * FROM tasks
+       WHERE recurrence IS NOT NULL AND completed_at IS NULL AND reminded_at IS NOT NULL AND next_at <= now()
+       ORDER BY next_at LIMIT 200 FOR UPDATE SKIP LOCKED`
+    );
+    const now = Date.now();
+    for (const row of rows) {
+      const start = row.recur_start.toISOString();
+      let latest: string = row.next_at.toISOString();
+      for (;;) {
+        const following = nextOccurrence(start, row.recurrence, row.recur_timezone, Date.parse(latest));
+        if (Date.parse(following) > now) break;
+        latest = following;
+      }
+      await moveOccurrence(client, row, latest);
+    }
+    return rows.length;
+  });
 }
 
 export async function deleteTask(id: string, userId: string): Promise<void> {
@@ -757,14 +912,20 @@ export type DueTask = Task & {
 };
 
 /** Uncompleted tasks whose due time has passed and no reminder sent yet. */
-export async function listDueTasks(): Promise<DueTask[]> {
+export async function claimDueTasks(): Promise<DueTask[]> {
   const { rows } = await pool.query(
-    `SELECT t.*, u.email AS user_email, u.name AS user_name, u.timezone AS user_timezone,
-       u.email_verified_at IS NOT NULL AS email_verified, u.telegram_chat_id
-     FROM tasks t JOIN users u ON u.id = t.user_id
-     WHERE t.due_at <= now() AND t.completed_at IS NULL AND t.reminded_at IS NULL
-     ORDER BY t.due_at ASC LIMIT 50`
+    `WITH due AS (
+       SELECT id FROM tasks
+       WHERE due_at <= now() AND completed_at IS NULL AND reminded_at IS NULL
+         AND (remind_claimed_at IS NULL OR remind_claimed_at < now() - interval '2 minutes')
+       ORDER BY due_at LIMIT 50 FOR UPDATE SKIP LOCKED
+     )
+     UPDATE tasks t SET remind_claimed_at = now() FROM due, users u
+     WHERE t.id = due.id AND u.id = t.user_id
+     RETURNING t.*, u.email AS user_email, u.name AS user_name, u.timezone AS user_timezone,
+       u.email_verified_at IS NOT NULL AS email_verified, u.telegram_chat_id`
   );
+  rows.sort((a, b) => a.due_at - b.due_at);
   return rows.map((row) => ({
     ...toTask(row),
     userId: row.user_id,
@@ -776,8 +937,11 @@ export async function listDueTasks(): Promise<DueTask[]> {
   }));
 }
 
-export async function markTaskReminded(id: string): Promise<void> {
-  await pool.query(`UPDATE tasks SET reminded_at = now() WHERE id = $1`, [id]);
+export async function markTaskReminded(id: string, dueAt: string | null): Promise<void> {
+  await pool.query(
+    `UPDATE tasks SET reminded_at = now() WHERE id = $1 AND date_trunc('milliseconds', due_at) = $2::timestamptz`,
+    [id, dueAt]
+  );
 }
 
 /** Reminder emails sent to this user in the last 24 h — the per-user daily cap. */
@@ -791,19 +955,26 @@ export async function countRemindersSentToday(userId: string): Promise<number> {
 
 /** Email/push/Telegram button action — the signed token (or linked chat) is the authorization. */
 export async function completeTaskById(id: string): Promise<Task | null> {
-  const { rows } = await pool.query(
-    `UPDATE tasks SET completed_at = COALESCE(completed_at, now()) WHERE id = $1 RETURNING *`,
-    [id]
-  );
-  return rows[0] ? toTask(rows[0]) : null;
+  return transaction(async (client) => {
+    const { rows } = await client.query(`SELECT * FROM tasks WHERE id = $1 FOR UPDATE`, [id]);
+    if (!rows[0]) return null;
+    if (rows[0].recurrence) {
+      return rows[0].reminded_at ? moveOccurrence(client, rows[0], upcomingOccurrence(rows[0])) : toTask(rows[0]);
+    }
+    const { rows: updated } = await client.query(
+      `UPDATE tasks SET completed_at = COALESCE(completed_at, now()) WHERE id = $1 RETURNING *`,
+      [id]
+    );
+    return toTask(updated[0]);
+  });
 }
 
 /** Push the task `minutes` out and re-arm its reminder. */
 export async function snoozeTaskById(id: string, minutes: number): Promise<Task | null> {
   const { rows } = await pool.query(
     `UPDATE tasks
-     SET due_at = now() + make_interval(mins => $2), reminded_at = NULL
-     WHERE id = $1 AND completed_at IS NULL RETURNING *`,
+     SET due_at = now() + make_interval(mins => $2), reminded_at = NULL, remind_claimed_at = NULL
+     WHERE id = $1 AND completed_at IS NULL AND (recurrence IS NULL OR reminded_at IS NOT NULL) RETURNING *`,
     [id, minutes]
   );
   return rows[0] ? toTask(rows[0]) : null;
@@ -882,13 +1053,13 @@ export async function resolveDocChunks(
   return rows.map((r) => ({ documentId: r.document_id, idx: r.idx, page: r.page, content: r.content, name: r.name }));
 }
 
-export async function searchDocChunks(userId: string, tsquery: string, limit: number): Promise<ChunkHit[]> {
+export async function searchDocChunks(userId: string, tsquery: string, limit: number, pieces: string[] = []): Promise<ChunkHit[]> {
   const { rows } = await pool.query(
     `SELECT dc.document_id, dc.idx, dc.page, dc.content, d.name
-     FROM document_chunks dc JOIN documents d ON d.id = dc.document_id, to_tsquery('simple', $2) q
-     WHERE d.user_id = $1 AND dc.search @@ q
-     ORDER BY ts_rank(dc.search, q) DESC LIMIT $3`,
-    [userId, tsquery, limit]
+     FROM document_chunks dc JOIN documents d ON d.id = dc.document_id, to_tsquery('simple', $2) q, ${PIECE_HITS('dc.content', '$4')}
+     WHERE d.user_id = $1 AND (dc.search @@ q OR s.hits > 0)
+     ORDER BY ts_rank(dc.search, q) + s.hits DESC LIMIT $3`,
+    [userId, tsquery, limit, pieces]
   );
   return rows.map((r) => ({ documentId: r.document_id, idx: r.idx, page: r.page, content: r.content, name: r.name }));
 }
@@ -986,17 +1157,17 @@ export async function deleteGoogleToken(userId: string): Promise<void> {
 
 // --- Rate limits ---
 
-/** Counts one hit against `key` in a fixed window and returns the count so far. */
-export async function hitRateLimit(key: string, windowSec: number): Promise<number> {
+/** Counts hits against `key` in a fixed window and returns the count so far. */
+export async function hitRateLimit(key: string, windowSec: number, hits = 1): Promise<number> {
   const { rows } = await pool.query(
-    `INSERT INTO rate_limits (key, window_start, count) VALUES ($1, now(), 1)
+    `INSERT INTO rate_limits (key, window_start, count) VALUES ($1, now(), $3)
      ON CONFLICT (key) DO UPDATE SET
-       count = CASE WHEN rate_limits.window_start < now() - make_interval(secs => $2) THEN 1
-                    ELSE rate_limits.count + 1 END,
+       count = CASE WHEN rate_limits.window_start < now() - make_interval(secs => $2) THEN $3
+                    ELSE rate_limits.count + $3 END,
        window_start = CASE WHEN rate_limits.window_start < now() - make_interval(secs => $2) THEN now()
                            ELSE rate_limits.window_start END
      RETURNING count`,
-    [key, windowSec]
+    [key, windowSec, hits]
   );
   return rows[0].count;
 }
